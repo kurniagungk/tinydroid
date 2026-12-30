@@ -283,6 +283,7 @@ The renderer is in `core/src/gl/`. It needs no graphics card and no other librar
 - Native code can also draw into a window without OpenGL (`ANativeWindow`, `a64/ndk.rs`): RGBA, RGBX, RGB565, RGBA_1010102, YV12, NV21 and P010.
 
 `TINYDROID_GL=record=<file>` records all calls of an app; `tools/gl/harness` plays them again here and in Mesa, and compares the pictures. `TINYDROID_GL=errors,time,shaders,calls` reports while an app runs, `slow` turns the fast ways off.
+With GPU rendering, `TINYDROID_GL=time` lists the five calls with the highest total host time in the presenting context every 60 frames. Counts, totals and single-call maxima cover the interval. Time includes driver waits and does not measure asynchronous GPU execution.
 
 ### With a graphics card
 
