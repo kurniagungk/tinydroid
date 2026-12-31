@@ -62,6 +62,15 @@ struct Sound { on: bool, pcm: Vec<i16>, file: String }
 /// the same what else the computer does. 0: the usual clock; otherwise ns that were skipped
 static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn skipped() -> u64 { SKIPPED.load(std::sync::atomic::Ordering::Relaxed) }
+/// Nanoseconds since the first call, the macOS way: `Instant::now` asks for the timebase conversion every time, and this clock is asked very often
+#[cfg(target_os = "macos")]
+fn mach_ns() -> u64 {
+    static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static RATIO: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(|| unsafe { libc::mach_absolute_time() });
+    let (num, den) = *RATIO.get_or_init(|| unsafe { let mut t = libc::mach_timebase_info_data_t { numer: 0, denom: 0 }; libc::mach_timebase_info(&mut t); (t.numer as u64, t.denom as u64) });
+    ((unsafe { libc::mach_absolute_time() } - base) as u128 * num as u128 / den as u128) as u64
+}
 impl Host for H {
     fn turned(&mut self, w: i32, h: i32) { match &mut self.view { View::Nowhere => {} View::Front(f) => f.borrow_mut().turned(w, h), #[cfg(windows)] View::Window => os::window::turned(w, h) } }
     fn game(&mut self, on: bool) { os::game(on) }
@@ -87,6 +96,9 @@ impl Host for H {
     /// hours that nobody saw pass do not count, or everything that was to happen in them would happen at once.
     fn now(&self) -> u64 {
         if skipped() != 0 { return os::spent() + skipped(); }
+        #[cfg(target_os = "macos")]
+        let t = mach_ns();
+        #[cfg(not(target_os = "macos"))]
         let t = self.t0.elapsed().as_nanos() as u64;
         let (last, mut lost) = self.seen.get();
         if cfg!(windows) && last != 0 && t > last + 60_000_000_000 { lost += t - last; }

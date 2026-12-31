@@ -154,7 +154,7 @@ pub fn take(data: &str, path: &str) -> Option<(String, bool)> {
 }
 impl Serve {
     pub fn new(port: u16) -> Result<Serve, String> { let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("port {port}: {e}"))?; let _ = l.set_nonblocking(true); Ok(Serve { l, c: None, data: String::new(), open: None, size: (0, 0) }) }
-    pub fn resume(s: &str) -> Option<Serve> { let v: Vec<&str> = s.split(',').collect(); unsafe { let l: TcpListener = back(v.first()?)?; let _ = l.set_nonblocking(true); crate::os::sock::alone(raw(&l)); Some(Serve { data: String::new(), open: None, size: (0, 0), l, c: v.get(1).and_then(|f| back(f)).map(|f| { crate::os::sock::alone(raw(&f)); let mut c = Client::new(f, true); c.sound = v.get(2) == Some(&"1"); c }) }) } }
+    pub fn resume(s: &str) -> Option<Serve> { let v: Vec<&str> = s.split(',').collect(); unsafe { let l: TcpListener = back(v.first()?)?; let _ = l.set_nonblocking(true); crate::os::sock::alone(raw(&l)); Some(Serve { data: String::new(), open: None, size: (0, 0), l, c: v.get(1).and_then(|f| back(f)).map(|f| { crate::os::sock::alone(raw(&f)); let mut c = Client::new(f, true); c.sound = v.get(2) == Some(&"1"); #[cfg(target_os = "macos")] if v.get(3) == Some(&"1") { c.frame = crate::os::frame::Frame::open(); } c }) }) } }
     /// The page is gone, or another one takes its place: nobody says any more that a key comes up there.
     fn part(&mut self, m: &mut Machine) {
         if let Some(c) = self.c.take() {
@@ -165,7 +165,7 @@ impl Serve {
 }
 impl Front for Serve {
     /// Descriptors for `resume`, which keep the window connected over the change to another app.
-    fn keep(&mut self) -> Option<String> { let f = |s: Sock| { crate::os::inherit(s); s.to_string() }; let mut s = f(raw(&self.l)); if let Some(c) = &self.c { if c.up && c.out.is_empty() { s += &format!(",{},{}", f(raw(&c.s)), c.sound as i32); } } Some(s) }
+    fn keep(&mut self) -> Option<String> { let f = |s: Sock| { crate::os::inherit(s); s.to_string() }; let mut s = f(raw(&self.l)); if let Some(c) = &self.c { if c.up && c.out.is_empty() { s += &format!(",{},{}", f(raw(&c.s)), c.sound as i32); #[cfg(target_os = "macos")] if c.frame.is_some() { s += ",1"; } } } Some(s) }
     fn opened(&mut self) -> Option<String> { self.open.take() }
     fn turned(&mut self, w: i32, h: i32) { self.size = (w, h); }
     /// Sleep until something happens on a socket, at most `ns`.
@@ -233,16 +233,15 @@ impl Front for Serve {
             }
             return;
         }
-        let mut o: Vec<u8> = Vec::with_capacity(64 << 10);
+        let mut o: Vec<u8> = Vec::with_capacity(if c.literal && !short && w <= 0xffff { (if part.t == all.t { 12 } else { 0 }) + (w * 4 + 4) * (px.len() / stride) } else { 64 << 10 });
         if part.t == all.t { for v in [screen.0, screen.1, all.l, all.t, all.w(), all.h()] { o.extend((v as u16).to_le_bytes()); } }
         // Local windows can use one literal run per row without scanning for repeated colours.
         if c.literal && !short && w <= 0xffff {
-            o.reserve((w * 4 + 4) * (px.len() / stride));
             for l in px.chunks_exact(stride) {
                 o.extend_from_slice(&(0x8000_0000 | w as u32).to_le_bytes());
                 let start = o.len();
-                o.extend_from_slice(&l[..w * 4]);
-                for pixel in o[start..].chunks_exact_mut(4) { pixel[3] = 255; }
+                o.resize(start + w * 4, 0);
+                tinydroid_core::gfx::fit::copy_opaque_bytes(&l[..w * 4], &mut o[start..]);
             }
         } else {
             let mut row = vec![0u32; w];

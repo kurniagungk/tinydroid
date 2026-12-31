@@ -198,6 +198,8 @@ fn plain(d: u128, bw: usize, bh: usize, srgb: bool, out: &mut [[u8; 4]]) -> Opti
     } }
     Some(())
 }
+/// How many threads decode a picture with, asked once: asking the system for every texture is not free
+fn threads() -> usize { static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8)) }
 /// A whole picture
 pub fn picture(f: u32, w: usize, h: usize, d: &[u8]) -> Option<Vec<u8>> {
     let (bw, bh, srgb) = shape(f)?;
@@ -205,7 +207,7 @@ pub fn picture(f: u32, w: usize, h: usize, d: &[u8]) -> Option<Vec<u8>> {
     let mut o = vec![0u8; w * h * 4];
     let line = w.div_ceil(bw) * 16;
     // rows of blocks for as many threads as there are processors, if it is worth the while
-    let n = if w * h < 1 << 16 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) };
+    let n = if w * h < 1 << 16 { 1 } else { threads() };
     let rows = h.div_ceil(bh);
     let some = rows.div_ceil(n).max(1);
     let job = |o: &mut [u8], d: &[u8]| {

@@ -18,8 +18,7 @@ impl Frame {
         for (y, line) in px.chunks_exact(stride).enumerate() {
             let offset = ((part.t as usize + y) * w as usize + part.l as usize) * 4;
             let row = unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), stride) };
-            row.copy_from_slice(line);
-            for p in row.chunks_exact_mut(4) { p[3] = 255; }
+            tinydroid_core::gfx::fit::copy_opaque_bytes(line, row);
         }
         true
     }

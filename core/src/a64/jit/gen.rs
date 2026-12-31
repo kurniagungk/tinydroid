@@ -311,11 +311,27 @@ impl Gen {
                 self.a.movi(h, next);
                 self.put(30, h);
                 self.dirty.0 |= self.gmask() & 1 << 30;
+                if let Some(t) = self.bl[k].to[0] { return self.go(k, 0, self.bl[t].pc); }
                 match t { Some(t) => { let x = Out { from: vec![], pc: t, how: MISS, dirty: self.dirty, fl: self.st.fl, saved: self.st.saved, need: self.need, hot: self.bl[k].w >= 16, bare: false }; self.leave(&x) } None => self.away() }
             }
             K::Ind => {
                 let r = if i >> 10 & 63 != 0 && i >> 21 & 15 == 2 { 30 } else { rn(i) };
+                let back = self.bl[k].to;
+                // Comparing the return address destroys the host flags.
+                if back[0].is_some() { self.keep = self.need; self.clob(); }
                 let h = self.src(r, RAX);
+                for (w, t) in back.into_iter().enumerate() {
+                    let Some(t) = t else { continue };
+                    let pc = self.bl[t].pc;
+                    // CMP r64, imm32 sign-extends the address.
+                    if pc as i32 as i64 as u64 == pc {
+                        self.a.alu_i(CMP, true, h, pc as i32);
+                    } else {
+                        self.a.movi(RCX, pc);
+                        self.a.alu(CMP, true, h, Rm::R(RCX));
+                    }
+                    self.branch(k, w, pc, Cc::One(E));
+                }
                 self.a.mov(true, RAX, h);
                 self.away();
             }
@@ -707,6 +723,19 @@ impl Gen {
                     return put(self, d, hd);
                 }
                 V::S(m, 0, s @ 0..=3) if !sub && n != 31 && m != 31 => {
+                    // Only fuse spills: three-input LEA can be slower than two register adds.
+                    if !setf && d != 31 && self.map[d] == NOH && self.at + 1 < self.end {
+                        let next = &self.ins[self.at + 1];
+                        let i = next.i;
+                        if !next.f.slow && (i ^ self.i) >> 31 == 0 && i & 0x3f80_0000 == 0x1100_0000 && rd(i) == d && rn(i) == d {
+                            let offset = ((i >> 10 & 0xfff) << (12 * (i >> 22 & 1))) as i32;
+                            let hn = self.src(n, RAX);
+                            let hm = self.src(m, RDX);
+                            self.a.lea(w, hd, idx(hn, hm, s, if i & (1 << 30) == 0 { offset } else { -offset }));
+                            self.skip = 1;
+                            return put(self, d, hd);
+                        }
+                    }
                     if s == 0 && w && self.map[d.min(31)] == NOH && !live && (d == n || d == m) && d != 31 { self.clob(); let h = self.src(if d == n { m } else { n }, RAX); self.a.alu_m(ADD, true, slot(d), h); return; }
                     let hn = self.src(n, RAX);
                     if s == 0 && hd == hn && hd != RAX && !live { self.clob(); let r = self.rm(m); self.a.alu(ADD, w, hd, r); }

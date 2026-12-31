@@ -7,6 +7,17 @@ pub const NOH: u8 = 0xff;
 /// What the translator may ask about the program: how often a block was reached, and the words of the code.
 pub trait Look { fn count(&self, pc: u64) -> u32; fn word(&mut self, pc: u64) -> Option<u32>; /* is this one better left to the interpreter? */ fn odd(&self, _pc: u64) -> bool { false } }
 const MOST: usize = 384;
+const RET: u32 = 0xd65f_03c0;
+/// Where a small function without branches returns.
+fn leaf_end(t: u64, look: &mut dyn Look) -> Option<u64> {
+    for k in 0..32 {
+        let pc = t.wrapping_add(k * 4);
+        let i = look.word(pc)?;
+        if i == RET { return Some(pc); }
+        if look.odd(pc) || info(i, pc).k != K::Op { break; }
+    }
+    None
+}
 /// `S`: what the back end wants to remember about a place where a block starts
 pub struct Block<S> { /* flags needed by whom its ways out lead to */ pub ask: [u8; 2], pub pc: u64, pub at: usize, pub n: usize, pub w: u32, /* where the last instruction leads: elsewhere, and to what follows */ pub to: [Option<usize>; 2], pub canon: bool, pub head: u32, pub entry: bool, /* flags somebody still needs at its start */ pub need: u8, pub dirty: (u64, u32), /* registers that must hold what the guest has in them when it starts */ pub live: (u64, u32), /* general registers that somebody may read after it */ pub out: u32, pub state: S, pub lab: usize }
 pub struct Ins { pub i: u32, pub f: Info }
@@ -29,6 +40,8 @@ impl<S: Copy> Plan<S> {
         let mut start: std::collections::BTreeSet<u64> = [entry].into();
         let mut again = std::collections::BTreeSet::new();
         let mut work = vec![entry];
+        // Where an inlined function ends and where that call goes on.
+        let mut backs: Vec<(u64, u64)> = vec![];
         // a way is part of it if it has been taken before
         while let Some(p) = work.pop() {
             let mut pc = p;
@@ -49,7 +62,17 @@ impl<S: Copy> Plan<S> {
                         start.insert(next);
                         if look.count(next) > 0 || all { pc = next } else { break }
                     }
-                    K::Call(_) => { if look.count(next) > 0 || all { start.insert(next); again.insert(next); work.push(next); } break; }
+                    K::Call(to) => {
+                        if look.count(next) > 0 || all {
+                            start.insert(next); again.insert(next); work.push(next);
+                            if cfg!(target_arch = "x86_64") {
+                                if let Some(t) = to.filter(|&t| near(t)) {
+                                    if let Some(ret) = leaf_end(t, look) { start.insert(t); work.push(t); backs.push((ret, next)); }
+                                }
+                            }
+                        }
+                        break;
+                    }
                     K::Ind => break,
                 }
             }
@@ -69,15 +92,38 @@ impl<S: Copy> Plan<S> {
         for b in &mut self.bl { b.w = (look.count(b.pc) as u64 * 48 / top as u64).clamp(1, 255) as u32; }
         let at: std::collections::HashMap<u64, usize> = self.bl.iter().enumerate().map(|(k, b)| (b.pc, k)).collect();
         let mut preds = vec![0u32; self.bl.len()];
+        let mut calls = if backs.is_empty() { vec![] } else { vec![0u32; self.bl.len()] };
         for k in 0..self.bl.len() {
             let b = &self.bl[k];
             let end = b.pc + b.n as u64 * 4;
-            let to = match self.ins[b.at + b.n - 1].f.k { K::Op => [None, at.get(&end).copied()], K::Jump(t) => [at.get(&t).copied(), None], K::Cond(t) => [at.get(&t).copied(), at.get(&end).copied()], _ => [None, None] };
+            let last = &self.ins[b.at + b.n - 1];
+            let to = match last.f.k {
+                K::Op => [None, at.get(&end).copied()],
+                K::Jump(t) => [at.get(&t).copied(), None],
+                K::Cond(t) => [at.get(&t).copied(), at.get(&end).copied()],
+                K::Call(Some(t)) if backs.iter().any(|&(_, next)| next == end) => [at.get(&t).copied(), None],
+                K::Ind if last.i == RET => {
+                    let mut r = backs.iter().filter(|&&(ret, _)| ret == end - 4).filter_map(|&(_, next)| at.get(&next).copied());
+                    [r.next(), r.next()]
+                }
+                _ => [None, None],
+            };
+            if let (K::Call(_), Some(t)) = (last.f.k, to[0]) { calls[t] += b.w; }
             self.bl[k].to = to;
             for t in to.into_iter().flatten() {
                 preds[t] += 1;
                 // backwards: a loop, whose turns are counted at its start
                 if t <= k { let len: u32 = self.bl[t..=k].iter().map(|b| b.n as u32).sum(); self.bl[t].head = self.bl[t].head.max(len.min(120)); self.bl[t].canon = true; }
+            }
+        }
+        // A callee's count starts over when it gets a unit of its own.
+        for (k, w) in calls.into_iter().enumerate().filter(|&(_, w)| w != 0) {
+            let mut j = k;
+            loop {
+                let b = &mut self.bl[j];
+                b.w = b.w.max(w).min(255);
+                if self.ins[b.at + b.n - 1].f.k != K::Op { break; }
+                match b.to[1] { Some(t) => j = t, None => break }
             }
         }
         for (k, b) in self.bl.iter_mut().enumerate() {
@@ -129,9 +175,10 @@ impl<S: Copy> Plan<S> {
         // general registers and then vectors: how often each is used, and how often it would be loaded and stored on the ways in and out
         let (mut uses, mut ways) = ([0u32; 64], [0u32; 64]);
         let mut add = |t: &mut [u32; 64], g: u64, v: u32, w: u32| { let mut m = g & 0xffff_ffff | (v as u64) << 32; while m != 0 { t[m.trailing_zeros() as usize] += w; m &= m - 1; } };
-        for b in &self.bl {
+        let backs: Vec<usize> = self.bl.iter().filter(|b| self.ins[b.at + b.n - 1].f.k == K::Ind).flat_map(|b| b.to.into_iter().flatten()).collect();
+        for (k, b) in self.bl.iter().enumerate() {
             // the start of a loop is reached from outside only now and then
-            if b.entry { add(&mut ways, b.live.0, b.live.1, if b.head != 0 { b.w / 8 + 1 } else { b.w }); }
+            if b.entry { add(&mut ways, b.live.0, b.live.1, if b.head != 0 || backs.contains(&k) { b.w / 8 + 1 } else { b.w }); }
             let mut d = b.dirty;
             for x in &self.ins[b.at..b.at + b.n] {
                 if x.f.slow || x.f.k == K::Stop { add(&mut ways, !0, !0, b.w); add(&mut ways, d.0, d.1, b.w); } else { add(&mut uses, x.f.r as u64, x.f.vr, b.w); add(&mut uses, x.f.w as u64, x.f.vw, b.w); }
@@ -139,7 +186,9 @@ impl<S: Copy> Plan<S> {
                 d.1 |= x.f.vw;
             }
             // one of two ways that has not been taken yet will hardly be taken often
-            let out = match self.ins[b.at + b.n - 1].f.k { K::Op => b.to[1].is_none(), K::Jump(_) => b.to[0].is_none(), K::Cond(_) => { if b.to.iter().any(|t| t.is_none()) { add(&mut ways, d.0, d.1, b.w / 8); } false } _ => true };
+            let out = match self.ins[b.at + b.n - 1].f.k { K::Op => b.to[1].is_none(), K::Jump(_) => b.to[0].is_none(), K::Cond(_) => { if b.to.iter().any(|t| t.is_none()) { add(&mut ways, d.0, d.1, b.w / 8); } false }
+                K::Call(_) | K::Ind if b.to[0].is_some() => false,
+                _ => true };
             if out { add(&mut ways, d.0, d.1, b.w); }
         }
         // what is used seldom costs less where it is

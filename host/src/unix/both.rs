@@ -1,5 +1,10 @@
 //! What Linux and macOS have in common.
-pub fn random(b: &mut [u8]) { use std::io::Read; std::fs::File::open("/dev/urandom").unwrap().read_exact(b).unwrap(); }
+pub fn random(b: &mut [u8]) {
+    #[cfg(target_os = "macos")]
+    unsafe { libc::arc4random_buf(b.as_mut_ptr() as *mut libc::c_void, b.len()); }
+    #[cfg(not(target_os = "macos"))]
+    { use std::io::Read; std::fs::File::open("/dev/urandom").unwrap().read_exact(b).unwrap(); }
+}
 /// There is nothing here that seals something for a user: his files are his.
 pub fn seal(b: &[u8]) -> Option<Vec<u8>> { Some(b.to_vec()) }
 pub fn unseal(b: &[u8]) -> Option<Vec<u8>> { Some(b.to_vec()) }

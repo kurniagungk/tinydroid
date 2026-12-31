@@ -116,14 +116,11 @@ pub fn hush<R>(f: impl FnOnce(&dyn Fn(usize) -> bool) -> R) -> R { HUSH.store(tr
 /// The lock comes free between two turns of Java, which are a tenth of a ms long as a rule, and only for a moment. Whoever sleeps until then is not there in time:
 /// the first hand waited for him to wake up behind each turn, 20 us, a fifth of what the main thread had for a picture. So he stays awake for a while.
 fn queue() -> MutexGuard<'static, ()> {
-    let n = AWAKE.load(Relaxed);
-    let t = if n != 0 { Some(std::time::Instant::now()) } else { None };
-    while let Some(t) = t {
-        for _ in 0..20 {
+    if AWAKE.load(Relaxed) != 0 {
+        for _ in 0..40 {
             for _ in 0..8 { std::hint::spin_loop(); }
             match BIG.try_lock() { Ok(g) => return g, Err(TryLockError::Poisoned(e)) => return e.into_inner(), _ => {} }
         }
-        if t.elapsed().as_nanos() as u64 > n { break; }
     }
     BIG.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -485,7 +482,25 @@ fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
         calls += 1;
         if calls & 15 == 0 { let now = vm.host.now(); if now - start > TURN || now >= until || k == FIRST && CALL.load(Relaxed) { break; } }
         let from = if told.on { ticks() } else { 0 };
-        let (s, used) = if many() { RUN.fetch_add(1, SeqCst); free(vm, || { let r = spent(0, || c.cpu.run(200_000)); RUN.fetch_sub(1, SeqCst); r }) } else { c.cpu.run(200_000) };
+        let (s, used) = if many() {
+            // Keep running budget slices inside a single lock release so we do not contend on BIG just to check the turn deadline.
+            let h: *const dyn Host = &*vm.host;
+            RUN.fetch_add(1, SeqCst);
+            free(vm, || {
+                let r = spent(0, || {
+                    let mut total = 0u32;
+                    loop {
+                        let (s, u) = c.cpu.run(200_000);
+                        total = total.saturating_add(u);
+                        if s != Stop::Budget { break (s, total); }
+                        let now = unsafe { (*h).now() };
+                        if now.saturating_sub(start) > TURN || now >= until || k == FIRST && CALL.load(Relaxed) { break (Stop::Budget, total); }
+                    }
+                });
+                RUN.fetch_sub(1, SeqCst);
+                r
+            })
+        } else { c.cpu.run(200_000) };
         // somebody may have collected meanwhile, and called everybody an old one: what this one gets hold of from now on has to be looked at the next time
         t.fresh = true;
         if told.on { told.arm(t.id, from); }

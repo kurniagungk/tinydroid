@@ -4,13 +4,66 @@
 
 /// Red, green, blue as the device has them, to blue, green, red. Neither has to lie at a multiple of four.
 pub unsafe fn turn(from: *const u8, to: *mut u8, n: usize) {
+    swap_rb::<false>(from, to, n);
+}
+
+pub fn opaque_bgra(from: &[u8], to: &mut [u8]) {
+    assert!(from.len() >= to.len() && to.len() % 4 == 0);
+    unsafe { swap_rb::<true>(from.as_ptr(), to.as_mut_ptr(), to.len() / 4); }
+}
+
+/// Copy RGBA/BGRA pixels while setting every alpha byte to 255. Neither buffer has to be aligned to four bytes.
+pub fn copy_opaque_bytes(from: &[u8], to: &mut [u8]) {
+    assert!(from.len() >= to.len() && to.len() % 4 == 0);
+    let n = to.len() / 4;
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let alpha = _mm_set1_epi32(0xff00_0000u32 as i32);
+        while i + 4 <= n {
+            let v = _mm_loadu_si128(from.as_ptr().add(i * 4) as *const __m128i);
+            _mm_storeu_si128(to.as_mut_ptr().add(i * 4) as *mut __m128i, _mm_or_si128(v, alpha));
+            i += 4;
+        }
+    }
+    unsafe {
+        while i < n {
+            let v = (from.as_ptr().add(i * 4) as *const u32).read_unaligned() | 0xff00_0000;
+            (to.as_mut_ptr().add(i * 4) as *mut u32).write_unaligned(v);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn shuffle<const OPAQUE: bool>(from: *const u8, to: *mut u8, n: usize) -> usize {
+    use std::arch::x86_64::*;
+    let mut i = 0;
+    let order = _mm_setr_epi8(2,1,0,3, 6,5,4,7, 10,9,8,11, 14,13,12,15);
+    while i + 4 <= n {
+        let v = _mm_loadu_si128(from.add(i * 4).cast());
+        let v = _mm_shuffle_epi8(v, order);
+        let v = if OPAQUE { _mm_or_si128(v, _mm_set1_epi32(0xff00_0000u32 as i32)) } else { v };
+        _mm_storeu_si128(to.add(i * 4).cast(), v);
+        i += 4;
+    }
+    i
+}
+
+unsafe fn swap_rb<const OPAQUE: bool>(from: *const u8, to: *mut u8, n: usize) {
     let mut i = 0;
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
+        if n >= 16 && is_x86_feature_detected!("ssse3") {
+            i = shuffle::<OPAQUE>(from, to, n);
+        }
         let (ga, low) = (_mm_set1_epi32(0xff00_ff00u32 as i32), _mm_set1_epi32(0xff));
         while i + 4 <= n {
             let v = _mm_loadu_si128(from.add(i * 4) as *const __m128i);
+            let v = if OPAQUE { _mm_or_si128(v, _mm_set1_epi32(0xff00_0000u32 as i32)) } else { v };
             let r = _mm_slli_epi32(_mm_and_si128(v, low), 16);
             let b = _mm_and_si128(_mm_srli_epi32(v, 16), low);
             _mm_storeu_si128(to.add(i * 4) as *mut __m128i, _mm_or_si128(_mm_and_si128(v, ga), _mm_or_si128(r, b)));
@@ -19,6 +72,7 @@ pub unsafe fn turn(from: *const u8, to: *mut u8, n: usize) {
     }
     while i < n {
         let v = (from.add(i * 4) as *const u32).read_unaligned();
+        let v = if OPAQUE { v | 0xff00_0000 } else { v };
         (to.add(i * 4) as *mut u32).write_unaligned(v & 0xff00_ff00 | (v & 0xff) << 16 | v >> 16 & 0xff);
         i += 1;
     }
@@ -165,11 +219,29 @@ mod tests {
     #[test]
     fn colours() {
         let mut next = dice();
-        for n in [0usize, 1, 3, 4, 5, 17] {
+        for n in [0usize, 1, 3, 4, 5, 15, 16, 17, 1280] {
             let a: Vec<u32> = (0..n).map(|_| next()).collect();
             let mut b = vec![0u32; n];
             unsafe { turn(a.as_ptr() as *const u8, b.as_mut_ptr() as *mut u8, n); }
             for (a, b) in a.iter().zip(&b) { let (a, b) = (a.to_le_bytes(), b.to_le_bytes()); assert_eq!([a[2], a[1], a[0], a[3]], b); }
+        }
+        for n in [3, 4, 15, 16, 17, 1280] {
+            let mut bytes: Vec<u8> = (0..4*n+1).map(|_| next() as u8).collect();
+            let mut out = vec![0; 4*n];
+            opaque_bgra(&bytes[1..], &mut out);
+            let p = bytes[1..].as_mut_ptr();
+            unsafe { turn(p, p, n); }
+            for (a, b) in bytes[1..].chunks_exact(4).zip(out.chunks_exact(4)) {
+                assert_eq!([a[0], a[1], a[2], 255], b);
+            }
+        }
+        for n in [0, 1, 3, 4, 5, 15, 16, 17, 1280] {
+            let bytes: Vec<u8> = (0..4*n+1).map(|_| next() as u8).collect();
+            let mut out = vec![0; 4*n+1];
+            copy_opaque_bytes(&bytes[1..], &mut out[1..]);
+            for (a, b) in bytes[1..].chunks_exact(4).zip(out[1..].chunks_exact(4)) {
+                assert_eq!([a[0], a[1], a[2], 255], b);
+            }
         }
         let mut b = [0u32; 4];
         unsafe { widen([0xf800u16, 0x07e0, 0x001f, 0xffff].as_ptr() as *const u8, b.as_mut_ptr() as *mut u8, 4); }
