@@ -37,6 +37,9 @@ pub trait Front {
     fn opened(&mut self) -> Option<String>;
     fn ready(&self) -> bool;
     fn turned(&mut self, w: i32, h: i32);
+    /// Direct framebuffer backing when available, avoiding the intermediate band copy.
+    fn kept(&mut self, _w: i32, _h: i32, _moving: bool) -> Option<tinydroid_core::vm::Sheets> { None }
+    fn there(&mut self, _changed: &[IRect]) {}
     /// Lines of the part `all` of the picture; `more`: another part follows
     fn show(&mut self, all: &IRect, part: &IRect, px: &[u8], stride: usize, more: bool);
     fn title(&mut self, _t: &str) {}
@@ -167,7 +170,30 @@ impl Front for Serve {
     /// Descriptors for `resume`, which keep the window connected over the change to another app.
     fn keep(&mut self) -> Option<String> { let f = |s: Sock| { crate::os::inherit(s); s.to_string() }; let mut s = f(raw(&self.l)); if let Some(c) = &self.c { if c.up && c.out.is_empty() { s += &format!(",{},{}", f(raw(&c.s)), c.sound as i32); #[cfg(target_os = "macos")] if c.frame.is_some() { s += ",1"; } } } Some(s) }
     fn opened(&mut self) -> Option<String> { self.open.take() }
-    fn turned(&mut self, w: i32, h: i32) { self.size = (w, h); }
+    fn turned(&mut self, w: i32, h: i32) {
+        self.size = (w, h);
+        #[cfg(target_os = "macos")]
+        if let Some(c) = &mut self.c { if let Some(f) = &mut c.frame { f.invalidate(); } }
+    }
+    #[cfg(target_os = "macos")]
+    fn kept(&mut self, w: i32, h: i32, _moving: bool) -> Option<tinydroid_core::vm::Sheets> {
+        if !self.ready() || self.size != (w, h) { return None; }
+        self.c.as_mut()?.frame.as_mut()?.kept((w, h))
+    }
+    #[cfg(target_os = "macos")]
+    fn there(&mut self, changed: &[IRect]) {
+        let screen = self.size;
+        let Some(c) = &mut self.c else { return };
+        let Some(frame) = &mut c.frame else { return };
+        frame.mark_valid();
+        let all = changed.iter().fold(IRect::default(), |a, r| a.union(r)).sect(&IRect::new(0, 0, screen.0, screen.1));
+        if all.empty() { return; }
+        let mut header = [0u8; 12];
+        for (b, v) in header.chunks_exact_mut(2).zip([screen.0, screen.1, all.l, all.t, all.w(), all.h()]) { b.copy_from_slice(&(v as u16).to_le_bytes()); }
+        c.send(2, &header);
+        c.busy += 1;
+        c.flow();
+    }
     /// Sleep until something happens on a socket, at most `ns`.
     fn sleep(&self, ns: u64, more: Vec<(crate::os::sock::Sock, bool)>) {
         let mut l = more;

@@ -36,14 +36,59 @@ pub fn socket(kind: i32) -> i32 {
     }
 }
 pub const QUIET: i32 = 0;
-/// (poll knows only milliseconds, and select knows no numbers above 1023: a queue for this one time would cost more than waking up a little early and looking again)
+/// Wait on sockets and alarm kqueues with nanosecond precision so short waits wake immediately on events.
 pub fn sleep(p: &mut [libc::pollfd], ns: u64) {
-    let ms = ns / 1_000_000;
-    if ms == 0 && ns > 0 {
-        if unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, 0) } != 0 { return; }
+    if ns == 0 || p.len() > 8 {
+        let ms = ns / 1_000_000;
+        unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, ms.min(i32::MAX as u64) as i32); }
+        return;
+    }
+    if unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, 0) } != 0 { return; }
+    let q = unsafe { libc::kqueue() };
+    if q < 0 {
         std::thread::sleep(std::time::Duration::from_nanos(ns));
         unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, 0); }
         return;
     }
-    unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, ms.min(i32::MAX as u64) as i32); }
+    let mut changes = [libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() }; 16];
+    let mut n = 0usize;
+    for (idx, fd) in p.iter_mut().enumerate() {
+        fd.revents = 0;
+        if fd.events & libc::POLLIN != 0 {
+            changes[n] = libc::kevent { ident: fd.fd as usize, filter: libc::EVFILT_READ, flags: libc::EV_ADD | libc::EV_ONESHOT, fflags: 0, data: 0, udata: idx as *mut libc::c_void };
+            n += 1;
+        }
+        if fd.events & libc::POLLOUT != 0 {
+            changes[n] = libc::kevent { ident: fd.fd as usize, filter: libc::EVFILT_WRITE, flags: libc::EV_ADD | libc::EV_ONESHOT, fflags: 0, data: 0, udata: idx as *mut libc::c_void };
+            n += 1;
+        }
+    }
+    let ts = libc::timespec { tv_sec: (ns / 1_000_000_000) as _, tv_nsec: (ns % 1_000_000_000) as _ };
+    let mut out = [libc::kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() }; 16];
+    let got = unsafe { libc::kevent(q, changes.as_ptr(), n as _, out.as_mut_ptr(), out.len() as _, &ts) };
+    unsafe { libc::close(q); }
+    if got > 0 {
+        for ev in &out[..got as usize] {
+            let idx = ev.udata as usize;
+            if idx < p.len() {
+                if ev.filter == libc::EVFILT_READ { p[idx].revents |= libc::POLLIN; }
+                if ev.filter == libc::EVFILT_WRITE { p[idx].revents |= libc::POLLOUT; }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sleep_wakes_on_alarm_before_timeout() {
+        let alarm = Alarm::new();
+        let mut p = [libc::pollfd { fd: alarm.0, events: libc::POLLIN, revents: 0 }];
+        alarm.ring();
+        let t = std::time::Instant::now();
+        sleep(&mut p, 50_000_000);
+        assert!(t.elapsed().as_millis() < 25, "sleep did not wake promptly");
+        assert!(alarm.calm());
+        unsafe { libc::close(alarm.0); }
+    }
 }

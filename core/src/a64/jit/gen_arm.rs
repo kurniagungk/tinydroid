@@ -23,7 +23,7 @@ const T: [u8; 3] = [16, 17, 30];
 pub const HOSTS: [u8; 24] = [19, 20, 21, 22, 23, 24, 25, 26, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 pub const VHOSTS: [u8; 32] = { let mut v = [0; 32]; let mut k = 0; while k < 32 { v[k] = k as u8; k += 1; } v };
 /// Bits of an address that say where it is in the table of the goals looked for last
-pub const NEAR: i32 = 0x1ffc;
+pub const NEAR: i32 = 0xfffc;
 /// Why the code came back
 pub const MISS: u64 = 1;
 pub const INTP: u64 = 2;

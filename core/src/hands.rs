@@ -53,9 +53,71 @@ static CROWDS: AtomicU32 = AtomicU32::new(0);
 static SPAN: AtomicU64 = AtomicU64::new(0);
 static BEGAN: AtomicU64 = AtomicU64::new(0);
 /// For `report`, of each hand in ns: in code of the program, waiting for the lock, without work
+#[cfg(all(feature = "trace", debug_assertions))]
 static TIMES: [[AtomicU64; 3]; MOST] = [const { [const { AtomicU64::new(0) }; 3] }; MOST];
+#[cfg(all(feature = "trace", debug_assertions))]
 fn spent<R>(what: usize, f: impl FnOnce() -> R) -> R { let t = clock(); let r = f(); TIMES[jit::me()][what].fetch_add(clock() - t, Relaxed); r }
+#[cfg(not(all(feature = "trace", debug_assertions)))]
+fn spent<R>(_: usize, f: impl FnOnce() -> R) -> R { f() }
 fn clock() -> u64 { let v = DEVICE.load(Relaxed); if v.is_null() { 0 } else { let h: *const dyn Host = unsafe { &*(*v).host }; unsafe { (*h).now() } } }
+pub const PERF_LOCK: u8 = 1;
+pub const PERF_GL: u8 = 2;
+pub const PERF_ASTC: u8 = 4;
+pub const PERF_SLOW: u8 = 8;
+pub const PERF_JIT: u8 = 16;
+#[cfg(feature = "trace")]
+pub fn perf_mask() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("TINYDROID_PERF").map_or(0, |v| v.split(',').fold(0u8, |a, k| a | match k.trim() { "lock" => PERF_LOCK, "gl" => PERF_GL, "astc" => PERF_ASTC, "slow" => PERF_SLOW, "jit" => PERF_JIT, "all" => 31, _ => 0 })))
+}
+#[cfg(not(feature = "trace"))]
+#[inline(always)]
+pub fn perf_mask() -> u8 { 0 }
+#[cfg(all(feature = "trace", not(target_arch = "wasm32")))]
+pub(crate) fn perf_now() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+#[cfg(all(feature = "trace", target_arch = "wasm32"))]
+pub(crate) fn perf_now() -> u64 { clock() }
+#[cfg(feature = "trace")]
+struct LockStat { wait_ns: AtomicU64, spin_ns: AtomicU64, spin_ok: AtomicU64, spin_miss: AtomicU64, hold_ns: AtomicU64, free_n: AtomicU64, idle_spin_ns: AtomicU64, held_at: AtomicU64, waits: AtomicU64 }
+#[cfg(feature = "trace")]
+impl LockStat { const fn new() -> Self { Self { wait_ns: AtomicU64::new(0), spin_ns: AtomicU64::new(0), spin_ok: AtomicU64::new(0), spin_miss: AtomicU64::new(0), hold_ns: AtomicU64::new(0), free_n: AtomicU64::new(0), idle_spin_ns: AtomicU64::new(0), held_at: AtomicU64::new(0), waits: AtomicU64::new(0) } } }
+#[cfg(feature = "trace")]
+static LOCK_STATS: [LockStat; MOST] = [const { LockStat::new() }; MOST];
+#[cfg(feature = "trace")]
+fn spin_cfg() -> (u32, u32) {
+    static S: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("TINYDROID_SPIN").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    }).unwrap_or((40, 8)))
+}
+#[cfg(feature = "trace")]
+pub fn perf_report() -> Option<String> {
+    if perf_mask() & PERF_LOCK == 0 { return None; }
+    let n = THERE.load(Relaxed) as usize + 1;
+    let mut parts = Vec::new();
+    for k in 0..n.min(MOST) {
+        let s = &LOCK_STATS[k];
+        let w = s.waits.swap(0, Relaxed);
+        let wn = s.wait_ns.swap(0, Relaxed) as f64 / 1e6;
+        let sn = s.spin_ns.swap(0, Relaxed) as f64 / 1e6;
+        let ok = s.spin_ok.swap(0, Relaxed);
+        let ms = s.spin_miss.swap(0, Relaxed);
+        let hn = s.hold_ns.swap(0, Relaxed) as f64 / 1e6;
+        let fr = s.free_n.swap(0, Relaxed);
+        let id = s.idle_spin_ns.swap(0, Relaxed) as f64 / 1e6;
+        if w != 0 || ok != 0 || ms != 0 || hn > 0.0 || fr != 0 || id > 0.0 {
+            parts.push(format!("h{k}[wait={wn:.1}ms/{w} spin={sn:.1}ms ok/miss={ok}/{ms} hold={hn:.1}ms free={fr} idlespin={id:.1}ms]"));
+        }
+    }
+    let (it, pa) = spin_cfg();
+    (!parts.is_empty()).then(|| format!("lock(spin={it}x{pa}): {}", parts.join(" ")))
+}
+#[cfg(not(feature = "trace"))]
+pub fn perf_report() -> Option<String> { None }
 static BELL: Mutex<Option<fn()>> = Mutex::new(None);
 static GREET: Mutex<Option<fn(usize)>> = Mutex::new(None);
 /// So long a turn of a thread may be on a hand while others wait for one
@@ -117,10 +179,26 @@ pub fn hush<R>(f: impl FnOnce(&dyn Fn(usize) -> bool) -> R) -> R { HUSH.store(tr
 /// the first hand waited for him to wake up behind each turn, 20 us, a fifth of what the main thread had for a picture. So he stays awake for a while.
 fn queue() -> MutexGuard<'static, ()> {
     if AWAKE.load(Relaxed) != 0 {
-        for _ in 0..40 {
-            for _ in 0..8 { std::hint::spin_loop(); }
-            match BIG.try_lock() { Ok(g) => return g, Err(TryLockError::Poisoned(e)) => return e.into_inner(), _ => {} }
+        #[cfg(feature = "trace")]
+        let (iters, pauses) = spin_cfg();
+        #[cfg(not(feature = "trace"))]
+        let (iters, pauses) = (40u32, 8u32);
+        #[cfg(feature = "trace")]
+        let t0 = if perf_mask() & PERF_LOCK != 0 { perf_now() } else { 0 };
+        for _ in 0..iters {
+            for _ in 0..pauses { std::hint::spin_loop(); }
+            match BIG.try_lock() {
+                Ok(g) => {
+                    #[cfg(feature = "trace")]
+                    if t0 != 0 { let s = &LOCK_STATS[jit::me()]; s.spin_ns.fetch_add(perf_now() - t0, Relaxed); s.spin_ok.fetch_add(1, Relaxed); }
+                    return g;
+                }
+                Err(TryLockError::Poisoned(e)) => return e.into_inner(),
+                _ => {}
+            }
         }
+        #[cfg(feature = "trace")]
+        if t0 != 0 { let s = &LOCK_STATS[jit::me()]; s.spin_ns.fetch_add(perf_now() - t0, Relaxed); s.spin_miss.fetch_add(1, Relaxed); }
     }
     BIG.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -128,24 +206,44 @@ fn queue() -> MutexGuard<'static, ()> {
 static AWAKE: AtomicU64 = AtomicU64::new(0);
 #[allow(static_mut_refs)]
 fn take() {
+    #[cfg(feature = "trace")]
+    let track = perf_mask() & PERF_LOCK != 0;
     let g = match BIG.try_lock() { Ok(g) => g, _ => {
         let since = &SINCE[jit::me()];
         since.store(clock().max(1), SeqCst);
-        let g = spent(1, || off(|| { WANT.fetch_add(1, SeqCst); let g = queue(); WANT.fetch_sub(1, SeqCst); g }));
-        let ns = clock().saturating_sub(since.swap(0, SeqCst));
         #[cfg(feature = "trace")]
+        let t0 = if track { perf_now() } else { 0 };
+        let g = spent(1, || off(|| { WANT.fetch_add(1, SeqCst); let g = queue(); WANT.fetch_sub(1, SeqCst); g }));
+        #[cfg(feature = "trace")]
+        if track { let s = &LOCK_STATS[jit::me()]; s.wait_ns.fetch_add(perf_now() - t0, Relaxed); s.waits.fetch_add(1, Relaxed); }
+        #[cfg(not(all(feature = "trace", debug_assertions)))]
+        since.store(0, SeqCst);
+        #[cfg(all(feature = "trace", debug_assertions))]
+        let ns = clock().saturating_sub(since.swap(0, SeqCst));
+        #[cfg(all(feature = "trace", debug_assertions))]
         WAITED[(jit::me() != 0) as usize][(64 - (ns / 1000).leading_zeros()).min(15) as usize].fetch_add(1, Relaxed);
         g
     } };
+    #[cfg(feature = "trace")]
+    if track { LOCK_STATS[jit::me()].held_at.store(perf_now(), Relaxed); }
     unsafe { HOLD[jit::me()] = Some(g); }
     WHO.store(jit::me() as u32 + 1, SeqCst);
 }
 #[allow(static_mut_refs)]
-fn leave() { WHO.store(0, SeqCst); unsafe { HOLD[jit::me()] = None; } }
+fn leave() {
+    #[cfg(feature = "trace")]
+    if perf_mask() & PERF_LOCK != 0 {
+        let s = &LOCK_STATS[jit::me()];
+        let at = s.held_at.swap(0, Relaxed);
+        if at != 0 { s.hold_ns.fetch_add(perf_now().saturating_sub(at), Relaxed); }
+    }
+    WHO.store(0, SeqCst);
+    unsafe { HOLD[jit::me()] = None; }
+}
 /// Since when each of them has been waiting for the lock; 0: he is not
 static SINCE: [AtomicU64; MOST] = [const { AtomicU64::new(0) }; MOST];
 /// For `report`: how often the first hand, and any of the others, has waited for less than 1, 2, 4 ... us
-#[cfg(feature = "trace")]
+#[cfg(all(feature = "trace", debug_assertions))]
 static WAITED: [[AtomicU32; 16]; 2] = [const { [const { AtomicU32::new(0) }; 16] }; 2];
 /// Who has the lock, counted from 1; 0: nobody
 static WHO: AtomicU32 = AtomicU32::new(0);
@@ -154,6 +252,8 @@ static WHO: AtomicU32 = AtomicU32::new(0);
 pub fn free<R>(vm: &mut Vm, f: impl FnOnce() -> R) -> R {
     // The compiler takes a `&mut` for a promise that nobody else changes what is behind it: it would find nothing to restore, and whoever called
     // us would go on with what he had read before. So the device leaves its sight here.
+    #[cfg(feature = "trace")]
+    if perf_mask() & PERF_LOCK != 0 { LOCK_STATS[jit::me()].free_n.fetch_add(1, Relaxed); }
     let vm: *mut Vm = std::hint::black_box(vm);
     unsafe {
         let keep = ((*vm).cur, (*vm).cm, (*vm).since);
@@ -311,10 +411,14 @@ pub fn report(vm: &Vm) -> Option<String> {
     let n = CROWDS.load(Relaxed);
     if n == 0 { return None; }
     let ns = SPAN.load(Relaxed) + if many() { vm.host.now() - BEGAN.load(Relaxed) } else { 0 };
+    let summary = format!("{} hands came {n} times, for {} ms", THERE.load(Relaxed) + 1, ns / 1_000_000);
+    #[cfg(all(feature = "trace", debug_assertions))]
     let l = TIMES.iter().take(THERE.load(Relaxed) as usize + 1).map(|t| format!("{} + {} + {}", t[0].load(Relaxed) / 1_000_000, t[1].load(Relaxed) / 1_000_000, t[2].load(Relaxed) / 1_000_000)).collect::<Vec<_>>().join(", ");
-    #[cfg(feature = "trace")]
+    #[cfg(all(feature = "trace", debug_assertions))]
     let l = format!("{l}; waited for less than 1, 2, 4 ... us: {}", WAITED.iter().map(|h| h.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" / "));
-    Some(format!("{} hands came {n} times, for {} ms; computing + waiting for the lock + idle: {l}", THERE.load(Relaxed) + 1, ns / 1_000_000))
+    #[cfg(all(feature = "trace", debug_assertions))]
+    let summary = format!("{summary}; computing + waiting for the lock + idle: {l}");
+    Some(summary)
 }
 /// The others stop wherever they are and never touch anything again: this process is about to end.
 #[allow(static_mut_refs)]
@@ -424,7 +528,11 @@ fn idle_(vm: &mut Vm, seen: u32, now: u64, until: u64) {
     let h: *const dyn Host = &*vm.host;
     IDLE.fetch_add(1, SeqCst);
     leave();
+    #[cfg(feature = "trace")]
+    let t0 = if perf_mask() & PERF_LOCK != 0 { perf_now() } else { 0 };
     spent(2, || off(|| loop { for _ in 0..60 { if MORE.load(Relaxed) != seen { return; } std::hint::spin_loop(); } if unsafe { (*h).now() } >= end { return; } }));
+    #[cfg(feature = "trace")]
+    if t0 != 0 { LOCK_STATS[jit::me()].idle_spin_ns.fetch_add(perf_now() - t0, Relaxed); }
     take();
     IDLE.fetch_sub(1, SeqCst);
     // under the lock nobody can add anything unseen

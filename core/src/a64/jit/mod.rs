@@ -758,6 +758,54 @@ impl Jit {
 }
 /// What an instruction is, without its registers
 fn class(i: u32) -> String { format!("{:08x}", if i >> 25 & 7 == 7 { if i >> 24 & 15 == 15 { i & 0xffc0_fc00 } else { i & 0xffe0_fc00 } } else { i & 0xffe0_fc00 }) }
+#[cfg(feature = "trace")]
+fn slow_hist() -> &'static Mutex<HashMap<u32, (u64, u32, u64)>> {
+    static H: std::sync::OnceLock<Mutex<HashMap<u32, (u64, u32, u64)>>> = std::sync::OnceLock::new();
+    H.get_or_init(|| Mutex::new(HashMap::new()))
+}
+#[cfg(feature = "trace")]
+fn slow_key(i: u32) -> u32 { if i >> 25 & 7 == 7 { if i >> 24 & 15 == 15 { i & 0xffc0_fc00 } else { i & 0xffe0_fc00 } } else { i & 0xffe0_fc00 } }
+#[cfg(feature = "trace")]
+pub fn perf_report() -> Option<Vec<String>> {
+    let m = crate::hands::perf_mask();
+    if m & (crate::hands::PERF_SLOW | crate::hands::PERF_JIT) == 0 { return None; }
+    let mut out = Vec::new();
+    if m & crate::hands::PERF_SLOW != 0 {
+        let mut h = std::mem::take(&mut *slow_hist().lock().unwrap_or_else(|e| e.into_inner()));
+        if !h.is_empty() {
+            let total: u64 = h.values().map(|v| v.0).sum();
+            let mut v: Vec<(u32, u64, u32, u64)> = h.drain().map(|(k, (n, sample, pc))| (k, n, sample, pc)).collect();
+            v.sort_by_key(|x| std::cmp::Reverse(x.1));
+            let top: Vec<String> = v.iter().take(25).map(|(k, n, s, pc)| format!("{k:08x}:{n}(ex={s:08x}@{pc:#x})")).collect();
+            out.push(format!("jit-slow: total={total} {}", top.join(", ")));
+        }
+    }
+    if m & crate::hands::PERF_JIT != 0 {
+        if let Some(j) = jit() {
+            let rx = j.s.rx as u64;
+            let live = j.regions.iter().filter(|r| !r.dead).count();
+            out.push(format!("jit-map: rx={rx:#x} len={:#x} live_units={live} top={:#x}", j.s.len, j.top));
+            // Emit one line per new unit so any sample address in this process maps back to guest lo..hi.
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let prev = SEEN.load(Relaxed);
+            if j.stats.units > prev {
+                let mut count = 0usize;
+                for r in j.regions.iter().rev() {
+                    if r.dead { continue; }
+                    let hlo = rx + r.at as u64;
+                    let hhi = hlo + r.len as u64;
+                    out.push(format!("jit-unit: host=[{hlo:#x},{hhi:#x}) guest=[{:#x},{:#x}) careful={}", r.lo, r.hi(), r.careful as u8));
+                    count += 1;
+                    if count >= 4000 { break; }
+                }
+                SEEN.store(j.stats.units, Relaxed);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+#[cfg(not(feature = "trace"))]
+pub fn perf_report() -> Option<Vec<String>> { None }
 
 /// Tests count instructions and not time.
 pub(crate) static mut EXACT: bool = false;
@@ -765,6 +813,13 @@ pub(crate) static mut EXACT: bool = false;
 trap::plain! { fn slow(c: *mut Cpu, pc: u64) -> u64 {
     let c = unsafe { &mut *c };
     let i = unsafe { *(pc as usize as *const u32) };
+    #[cfg(feature = "trace")]
+    if crate::hands::perf_mask() & crate::hands::PERF_SLOW != 0 {
+        let mut h = slow_hist().lock().unwrap_or_else(|e| e.into_inner());
+        let e = h.entry(slow_key(i)).or_insert((0, i, pc));
+        e.0 += 1;
+        e.2 = pc;
+    }
     c.flags_in();
     c.pc = pc + 4;
     c.busy = 1;

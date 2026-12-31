@@ -565,9 +565,26 @@ impl Ren {
         let (ox, oy) = self.at();
         let mut full = vec![];
         let _look = sh.need(inv, i, pt.flags & F_FILTER != 0);
+        // Feed whole-pixel shifted RGBA rows straight into the blender instead of copying them into self.src first.
+        let direct = if !solid && pt.mode == SRC_OVER && pt.filter.is_none() && mul(pt.color >> 24, alpha) == 255 && self.lays.is_empty() {
+            let m = &inv.0;
+            if m[0] == 1. && m[1] == 0. && m[3] == 0. && m[4] == 1. && m[6] == 0. && m[7] == 0. && m[2].fract() == 0. && m[5].fract() == 0. {
+                match &sh.kind { Kind::Image(b, 0, 0) if b.fmt == Fmt::Rgba && b.gl.is_none() && b.yuv.is_none() && b.w > 0 && b.h > 0 => Some((b, m[2] as i32, m[5] as i32)), _ => None }
+            } else { None }
+        } else { None };
         for y in i.t..i.b {
             if solid && self.st.last().unwrap().masks.list().iter().all(|m| m.open(y + oy, i.l + ox, i.r + ox)) { if let Some(p) = self.place(i.l + ox, y + oy, i.w()).filter(|p| *p as usize & 3 == 0) { sh.row(inv, i.l, y, pt.flags & F_FILTER != 0, unsafe { std::slice::from_raw_parts_mut(p, n) }); continue; } }
             if full.is_empty() { full = vec![255u8; n]; }
+            if let Some((b, dx, dy)) = direct {
+                let (sx, sy) = (i.l + dx, y + dy);
+                let px: &[u8] = unsafe { &*b.px.as_ptr() };
+                if sx >= 0 && sx + i.w() <= b.w && sy >= 0 && sy < b.h && px.len() >= b.w as usize * b.h as usize * 4 {
+                    let row = super::paint::through(px, sy as usize, 1, b.stride(), false);
+                    let src = unsafe { std::slice::from_raw_parts((row as *const u32).add(sx as usize), n) };
+                    self.put(y, i.l, &full, Src::Row(src), SRC_OVER);
+                    continue;
+                }
+            }
             self.shade(y, i.l, &full, sh, inv, pt, alpha);
         }
     }

@@ -69,6 +69,11 @@ pool! {
     ONES [!0; 2];
     M255 h(255); M65535 w(65535);
     TWO w(0x4000_0000); TWOD [2f64.to_bits(); 2]; THREE w(0x4040_0000); THREED [3f64.to_bits(); 2]; HALF w(0x3f00_0000); HALFD [0.5f64.to_bits(); 2];
+    ONEHALF w(0x3fc0_0000); ONEHALFD [1.5f64.to_bits(); 2];
+    QNANS w(0x7fc0_0000); QNAND [0x7ff8_0000_0000_0000; 2];
+    QBITS w(0x0040_0000); QBITD [1u64 << 51; 2];
+    INFS w(0x7f80_0000); INFD [0x7ff0_0000_0000_0000; 2];
+    MAXS w(0x7f7f_ffff); MAXD [0x7fef_ffff_ffff_ffff; 2];
     // the tables of `tbl` with 1 to 4 registers: added to a number, whatever is beyond the end gets the highest bit
     B60 b(0x60); B50 b(0x50); B40 b(0x40);
     // shifts by numbers in lanes: places to add, the smallest, half of the last place, and powers of two, their lower and upper bytes
@@ -383,9 +388,28 @@ impl Gen {
     /// Not, by way of xmm3
     fn vnot(&mut self, d: u8, a: u8) { let k = self.k(C::ONES); self.x3(PXOR, d, a, k); }
     /// The result of an operation on numbers is in x: if it is none, let the interpreter do the instruction again.
+    /// When `DN=1` and no FP exception traps are enabled, replace vector NaN lanes inline with default quiet NaN.
     /// Registers of the guest must not have changed yet.
     fn check(&mut self, vec: bool, dbl: bool, x: u8) {
         self.clob();
+        if vec && self.a.avx && x != 3 {
+            let pre = if dbl { P66 } else { N };
+            self.x3i((pre, 1, 0xc2), 3, x, x, 3);
+            self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(3), 0);
+            self.a.test(false, RAX, RAX);
+            let ok = self.a.jcc8(E);
+            self.a.mov(false, RAX, cpu(std::mem::offset_of!(Cpu, fpcr)));
+            self.a.alu_i(AND, false, RAX, 0x0200_9f00);
+            self.a.alu_i(CMP, false, RAX, 0x0200_0000);
+            let slow = self.a.jcc_(NE);
+            self.later(vec![slow]);
+            let qn = self.k(if dbl { C::QNAND } else { C::QNANS });
+            self.x3(PANDN, x, 3, x);
+            self.x3(PAND, 3, 3, qn);
+            self.x3(POR, x, x, 3);
+            self.a.to8(ok);
+            return;
+        }
         let j = if vec {
             self.x3i((if dbl { P66 } else { N }, 1, 0xc2), 3, x, x, 3);
             if self.a.avx { self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(3), 0); } else { self.a.sse(N, 1, 0x50, false, RAX, 3, 0); }
@@ -394,13 +418,182 @@ impl Gen {
         } else { self.x2((if dbl { P66 } else { N }, 1, 0x2e), x, x); self.a.jcc_(P_) };
         self.later(vec![j]);
     }
+    #[inline] fn chk(&self) -> bool { self.careful || self.odd_fp }
+    /// The result of a binary vector FP op is in `x`, with untouched operands `a` and `b`.
+    /// When no FP exception traps are enabled, handles `DN=1` (all NaNs -> default QNaN) and `DN=0`
+    /// (generated NaNs like `0*inf` -> default QNaN; input NaNs match x86 except `a=QNaN, b=SNaN`).
+    fn check_bin(&mut self, dbl: bool, x: u8, a: u8, b: Rm) {
+        if !(self.a.avx && x != 3 && a != 0 && a != 3 && b != Rm::R(0) && b != Rm::R(3)) {
+            return self.check(true, dbl, x);
+        }
+        self.clob();
+        let vp = if dbl { P66 } else { N };
+        self.x3i((vp, 1, 0xc2), 3, x, x, 3);
+        self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(3), 0);
+        self.a.test(false, RAX, RAX);
+        let ok = self.a.jcc_(E);
+        self.a.mov(false, RAX, cpu(std::mem::offset_of!(Cpu, fpcr)));
+        self.a.test_i(false, RAX, 0x0000_9f00);
+        let slow_trap = self.a.jcc_(NE);
+        self.later(vec![slow_trap]);
+        let qn = self.k(if dbl { C::QNAND } else { C::QNANS });
+        self.a.test_i(false, RAX, 0x0200_0000);
+        let dn0 = self.a.jcc8(E);
+        // DN=1: replace all NaN lanes with default quiet NaN.
+        self.x3(PANDN, x, 3, x);
+        self.x3(PAND, 3, 3, qn);
+        self.x3(POR, x, x, 3);
+        let done_dn1 = self.a.jmp_();
+        // DN=0, no traps: replace generated NaNs with default quiet NaN; bail only if a=QNaN and b=SNaN.
+        self.a.to8(dn0);
+        let qbit_k = self.k(if dbl { C::QBITD } else { C::QBITS });
+        let eq_op = PEQ[if dbl { 3 } else { 2 }];
+        self.a.alu_i(SUB, true, RSP, 64);
+        self.vmovu_store(at(RSP, 0), x);
+        self.vmovu_store(at(RSP, 16), 3);
+        self.x3i((vp, 1, 0xc2), 0, a, a, 3);
+        self.vmovu_store(at(RSP, 32), 0); // a_nan
+        self.x3(PAND, 0, a, qbit_k);
+        self.x3(eq_op, 0, 0, qbit_k);
+        self.x3(PAND, 0, 0, at(RSP, 32)); // a_qnan
+        self.vmovu_store(at(RSP, 48), 0);
+        self.movv(0, b);
+        self.x3i((vp, 1, 0xc2), 3, 0, 0, 3); // b_nan
+        self.x3(POR, 3, 3, at(RSP, 32)); // a_nan | b_nan
+        self.x3(PANDN, 3, 3, at(RSP, 16)); // gen_nan = nan_mask & !(a_nan | b_nan)
+        self.vmovu_store(at(RSP, 32), 3);
+        self.x3i((vp, 1, 0xc2), 3, 0, 0, 3); // b_nan
+        self.x3(PAND, 0, 0, qbit_k);
+        self.x3(eq_op, 0, 0, qbit_k); // b_is_q
+        self.x3(PANDN, 3, 0, 3); // b_snan
+        self.x3(PAND, 3, 3, at(RSP, 48)); // a_qnan & b_snan
+        self.x3(PAND, 3, 3, at(RSP, 16)); // & nan_mask
+        self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(3), 0);
+        self.a.test(false, RAX, RAX);
+        let no_bad = self.a.jcc8(E);
+        self.a.alu_i(ADD, true, RSP, 64);
+        let slow_qsn = self.a.jmp_();
+        self.later(vec![slow_qsn]);
+        self.a.to8(no_bad);
+        self.vmovu(3, at(RSP, 32)); // gen_nan
+        self.vmovu(0, at(RSP, 0)); // orig_x
+        self.x3(PANDN, x, 3, 0);
+        self.x3(PAND, 3, 3, qn);
+        self.x3(POR, x, x, 3);
+        self.a.alu_i(ADD, true, RSP, 64);
+        self.a.to(done_dn1);
+        self.a.to(ok);
+    }
+    /// The result of a fused multiply-add `z + (±a) * b` is in `xmm0`, with untouched `z`, `a`, `b`.
+    /// When no FP exception traps are enabled, handles `DN=1` (all NaNs -> default QNaN) and `DN=0`
+    /// (generated NaNs -> default QNaN; `VFMADD231(z, a, b)` checks `(a, b, z)` while ARM checks
+    /// `(z, a, b)` signaling-before-quiet, so bail on `z_nan & (a_nan | b_nan | wild)`,
+    /// `a_qnan & b_snan`, or `neg_a` with NaN `a`).
+    fn check_fma(&mut self, dbl: bool, z: Rm, a: u8, b: Rm, neg_a: bool) {
+        if !(self.a.avx && z != Rm::R(0) && z != Rm::R(3) && a != 0 && a != 3 && b != Rm::R(0) && b != Rm::R(3)) {
+            return self.check(true, dbl, 0);
+        }
+        self.clob();
+        let vp = if dbl { P66 } else { N };
+        self.x3i((vp, 1, 0xc2), 3, 0, 0, 3);
+        self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(3), 0);
+        self.a.test(false, RAX, RAX);
+        let ok = self.a.jcc_(E);
+        self.a.mov(false, RAX, cpu(std::mem::offset_of!(Cpu, fpcr)));
+        self.a.test_i(false, RAX, 0x0000_9f00);
+        let slow_trap = self.a.jcc_(NE);
+        self.later(vec![slow_trap]);
+        let qn = self.k(if dbl { C::QNAND } else { C::QNANS });
+        self.a.test_i(false, RAX, 0x0200_0000);
+        let dn0 = self.a.jcc8(E);
+        // DN=1: replace all NaN lanes with default quiet NaN.
+        self.x3(PANDN, 0, 3, 0);
+        self.x3(PAND, 3, 3, qn);
+        self.x3(POR, 0, 0, 3);
+        let done_dn1 = self.a.jmp_();
+        // DN=0, no traps: bail on z_nan & (a_nan | b_nan | wild), a_qnan & b_snan, or FMLS with NaN a.
+        self.a.to8(dn0);
+        let qbit_k = self.k(if dbl { C::QBITD } else { C::QBITS });
+        let abs_k = self.k(if dbl { C::A64 } else { C::A32 });
+        let inf_k = self.k(if dbl { C::INFD } else { C::INFS });
+        let eq_op = PEQ[if dbl { 3 } else { 2 }];
+        // 16-byte aligned slots (no red zone):
+        // [0]=orig_x, [16]=nan_mask, [32]=z_nan, [48]=a_nan, [64]=a_qnan then b_nan, [80]=bail, [96]=tmp
+        self.a.alu_i(SUB, true, RSP, 112);
+        self.vmovu_store(at(RSP, 0), 0);
+        self.vmovu_store(at(RSP, 16), 3);
+        // z_nan
+        self.movv(0, z);
+        self.x3i((vp, 1, 0xc2), 3, 0, 0, 3);
+        self.vmovu_store(at(RSP, 32), 3);
+        // a_nan, a_qnan
+        self.x3i((vp, 1, 0xc2), 3, a, a, 3);
+        self.vmovu_store(at(RSP, 48), 3);
+        self.x3(PAND, 0, a, qbit_k);
+        self.x3(eq_op, 0, 0, qbit_k);
+        self.x3(PAND, 0, 0, 3);
+        self.vmovu_store(at(RSP, 64), 0);
+        // b_nan, b_snan -> bail = (a_qnan & b_snan) | (neg_a ? a_nan : 0) | (z_nan & (a_nan | b_nan))
+        self.movv(0, b);
+        self.x3i((vp, 1, 0xc2), 3, 0, 0, 3); // b_nan
+        self.x3(PAND, 0, 0, qbit_k);
+        self.x3(eq_op, 0, 0, qbit_k); // b_is_q
+        self.x3(PANDN, 0, 0, 3); // b_snan
+        self.x3(PAND, 0, 0, at(RSP, 64)); // a_qnan & b_snan
+        if neg_a { self.x3(POR, 0, 0, at(RSP, 48)); } // FMLS: bail on NaN a (sign flip)
+        self.vmovu_store(at(RSP, 80), 0);
+        self.vmovu_store(at(RSP, 64), 3); // save b_nan for gen_nan
+        self.vmovu(0, at(RSP, 48)); // a_nan
+        self.x3(POR, 0, 0, 3); // a_nan | b_nan
+        self.x3(PAND, 0, 0, at(RSP, 32)); // z_nan & (a_nan | b_nan)
+        self.x3(POR, 0, 0, at(RSP, 80));
+        self.vmovu_store(at(RSP, 80), 0);
+        // wild = (a==0 & |b|==inf) | (b==0 & |a|==inf); bail |= z_nan & wild
+        self.vzero(0);
+        self.x3i((vp, 1, 0xc2), 3, a, 0, 0); // a==0
+        self.movv(0, b);
+        self.x3(PAND, 0, 0, abs_k);
+        self.x3i((vp, 1, 0xc2), 0, 0, inf_k, 0); // |b|==inf
+        self.x3(PAND, 3, 3, 0);
+        self.vmovu_store(at(RSP, 96), 3);
+        self.vzero(0);
+        self.x3i((vp, 1, 0xc2), 3, 0, b, 0); // b==0
+        self.x3(PAND, 0, a, abs_k);
+        self.x3i((vp, 1, 0xc2), 0, 0, inf_k, 0); // |a|==inf
+        self.x3(PAND, 3, 3, 0);
+        self.x3(POR, 3, 3, at(RSP, 96)); // wild
+        self.x3(PAND, 3, 3, at(RSP, 32)); // z_nan & wild
+        self.x3(POR, 3, 3, at(RSP, 80));
+        self.x3(PAND, 3, 3, at(RSP, 16)); // & nan_mask
+        self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(3), 0);
+        self.a.test(false, RAX, RAX);
+        let no_bad = self.a.jcc8(E);
+        self.a.alu_i(ADD, true, RSP, 112);
+        let slow_qsn = self.a.jmp_();
+        self.later(vec![slow_qsn]);
+        self.a.to8(no_bad);
+        // gen_nan = nan_mask & !(z_nan | a_nan | b_nan)
+        self.vmovu(3, at(RSP, 64)); // b_nan
+        self.x3(POR, 3, 3, at(RSP, 32));
+        self.x3(POR, 3, 3, at(RSP, 48));
+        self.x3(PANDN, 3, 3, at(RSP, 16)); // gen_nan
+        self.vmovu(0, at(RSP, 0)); // orig_x
+        self.x3(PANDN, 0, 3, 0);
+        self.x3(PAND, 3, 3, qn);
+        self.x3(POR, 0, 0, 3);
+        self.a.alu_i(ADD, true, RSP, 112);
+        self.a.to(done_dn1);
+        self.a.to(ok);
+    }
     /// An operation of this machine that raises "invalid" when the interpreter has to do it
     fn fop(&mut self, vec: bool, dbl: bool, op: u8, x: u8, a: u8, b: Rm) {
         let pre = match (vec, dbl) { (true, false) => N, (true, true) => P66, (false, false) => PF3, _ => PF2 };
-        if self.careful { self.clob(); }
+        if self.chk() { self.clob(); }
         self.trap();
         self.x3((pre, 1, op), x, a, b);
-        if self.careful { self.check(vec, dbl, x); }
+        if self.chk() {
+            if vec && b != Rm::R(x) && a != x { self.check_bin(dbl, x, a, b); } else { self.check(vec, dbl, x); }
+        }
     }
 
     // ---- everything ----
@@ -527,7 +720,7 @@ impl Gen {
                 self.flags_there();
             }
             2 => {
-                let op = match i >> 12 & 15 { 0 | 8 => 0x59, 1 => 0x5e, 2 => 0x58, 3 => 0x5c, 4..=7 => return self.fminmax(false, dbl, i >> 12 & 1 != 0, false, d, n, m, true), _ => return self.call_slow() };
+                let op = match i >> 12 & 15 { 0 | 8 => 0x59, 1 => 0x5e, 2 => 0x58, 3 => 0x5c, 4..=7 => return self.fminmax(false, dbl, i >> 12 & 1 != 0, false, false, d, n, m, true), _ => return self.call_slow() };
                 let a = self.vs(n, 0);
                 let v = self.vm(m);
                 // into its place at once, if that does not hold an operand that may be needed again
@@ -614,21 +807,258 @@ impl Gen {
     }
     /// 2 - n * m, or half of 3 - n * m: the steps of approximations
     fn step(&mut self, vec: bool, dbl: bool, half: bool, d: usize, n: usize, m: usize, q: bool) {
-        if half && self.careful { return self.call_slow(); }
         let k = self.k(match (half, dbl) { (false, false) => C::TWO, (false, true) => C::TWOD, (_, false) => C::THREE, _ => C::THREED });
         self.movv(0, k);
         let (mut a, mut b) = (self.vs(n, 1), self.vm(m));
         if vec && !q { self.x2(MOVQ, 1, a); a = 1; self.x2(MOVQ, 2, b); b = Rm::R(2); }
         self.clob();
+        let max_fast = vec && self.a.avx && half && self.chk() && a != 2 && b != Rm::R(2);
+        if half && self.chk() && !max_fast {
+            // Under directed rounding modes (RMode != 0), (3 - a*b) can clamp to ±MAX instead of ±inf,
+            // bypassing the (xmm0 - xmm0) overflow check even though 0.5 * (3 - a*b) is exact and finite.
+            self.a.mov(false, RAX, cpu(std::mem::offset_of!(Cpu, fpcr)));
+            self.a.test_i(false, RAX, 0x00c0_0000);
+            let rmode_slow = self.a.jcc_(NE);
+            self.later(vec![rmode_slow]);
+        }
         self.trap();
         self.a.vex(P66, 2, if vec { 0xbc } else { 0xbd }, dbl, 0, a, b, 0);
+        let pre = if vec { if dbl { P66 } else { N } } else if dbl { PF2 } else { PF3 };
         if half {
             // half of what is too big may fit: only finite numbers go on, for the others the difference is none
             self.trap();
-            self.x3((if vec { if dbl { P66 } else { N } } else if dbl { PF2 } else { PF3 }, 1, 0x5c), 3, 0, 0);
+            self.x3((pre, 1, 0x5c), 3, 0, 0);
         }
-        self.check(vec, dbl, if half { 3 } else { 0 });
-        if half { let k = self.k(if dbl { C::HALFD } else { C::HALF }); self.x3((if dbl { P66 } else { N }, 1, 0x59), 0, 0, k); }
+        let mut past_half = None;
+        if vec && self.a.avx {
+            let vp = if dbl { P66 } else { N };
+            let eq_op = PEQ[if dbl { 3 } else { 2 }];
+            let check_reg = if half { 3 } else { 0 };
+            self.x3i((vp, 1, 0xc2), 3, check_reg, check_reg, 3);
+            if max_fast {
+                // Also enter cold path on ±MAX so directed-rounding overflow clamps are caught without reading fpcr on the fast path.
+                let abs_k = self.k(if dbl { C::A64 } else { C::A32 });
+                let max_k = self.k(if dbl { C::MAXD } else { C::MAXS });
+                self.x3(PAND, 2, 0, abs_k);
+                self.x3(eq_op, 2, 2, max_k);
+                self.x3(POR, 3, 3, 2);
+            }
+            self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(3), 0);
+            self.a.test(false, RAX, RAX);
+            let ok = self.a.jcc_(E);
+            self.a.mov(false, RAX, cpu(std::mem::offset_of!(Cpu, fpcr)));
+            self.a.test_i(false, RAX, 0x0000_9f00);
+            let slow = self.a.jcc_(NE);
+            self.later(vec![slow]);
+            // Preserve xmm0 (2 - a*b or 3 - a*b) and check mask; detect (0 * inf) lanes which yield 2.0 / 3.0 (before * 0.5).
+            let (abs_k, inf_k, qn_k, wild_k) = if dbl {
+                (self.k(C::A64), self.k(C::INFD), self.k(C::QNAND), self.k(if half { C::THREED } else { C::TWOD }))
+            } else {
+                (self.k(C::A32), self.k(C::INFS), self.k(C::QNANS), self.k(if half { C::THREE } else { C::TWO }))
+            };
+            // [0]=orig_x/patched_x, [16]=nan_mask, [32]=wild_nan/orig_x_or_rinf, [48]=inf_mask, [64]=a_nan/ab_inf, [80]=a_qnan
+            let frame = if half { 96 } else { 48 };
+            self.a.alu_i(SUB, true, RSP, frame);
+            self.vmovu_store(at(RSP, 0), 0);
+            if max_fast {
+                // Bail if RMode != 0 and any lane is ±MAX (could have clamped from ±Inf).
+                let max_k = self.k(if dbl { C::MAXD } else { C::MAXS });
+                self.a.test_i(false, RAX, 0x00c0_0000);
+                let rn_ok = self.a.jcc8(E);
+                self.x3(PAND, 3, 0, abs_k);
+                self.x3(eq_op, 3, 3, max_k);
+                self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(3), 0);
+                self.a.test(false, RAX, RAX);
+                let max_ok = self.a.jcc8(E);
+                self.a.alu_i(ADD, true, RSP, frame);
+                let max_slow = self.a.jmp_();
+                self.later(vec![max_slow]);
+                self.a.to8(max_ok);
+                self.a.to8(rn_ok);
+                // Recompute exact (nan | inf) mask from orig_x.
+                self.x3((pre, 1, 0x5c), 3, 0, 0);
+                self.x3i((vp, 1, 0xc2), 3, 3, 3, 3);
+            }
+            self.vmovu_store(at(RSP, 16), 3);
+            if half {
+                // Separate true NaN lanes ([16]) from ±Inf lanes ([48]) so ±Inf can be computed via 1.5 - (a*0.5)*b.
+                self.x3i((vp, 1, 0xc2), 3, 0, 0, 3);
+                self.x3(PANDN, 0, 3, at(RSP, 16));
+                self.vmovu_store(at(RSP, 48), 0); // inf_mask
+                self.vmovu_store(at(RSP, 16), 3); // nan_mask
+            }
+            // zero_a & inf_b
+            self.vzero(0);
+            self.x3i((vp, 1, 0xc2), 3, a, 0, 0);
+            self.movv(0, abs_k);
+            self.x3(PAND, 0, 0, b);
+            self.x3i((vp, 1, 0xc2), 0, 0, inf_k, 0);
+            self.x3(PAND, 3, 3, 0);
+            self.vmovu_store(at(RSP, 32), 3);
+            // zero_b & inf_a
+            self.vzero(0);
+            self.x3i((vp, 1, 0xc2), 3, 0, b, 0);
+            self.movv(0, abs_k);
+            self.x3(PAND, 0, a, 0);
+            self.x3i((vp, 1, 0xc2), 0, 0, inf_k, 0);
+            self.x3(PAND, 3, 3, 0);
+            self.x3(POR, 3, 3, at(RSP, 32));
+            self.x3(PAND, 3, 3, at(RSP, 16));
+            self.vmovu_store(at(RSP, 32), 3); // wild_nan
+            self.vmovu(0, at(RSP, 32));
+            self.vmovu(3, at(RSP, 16));
+            self.x3(PANDN, 3, 0, 3); // real_nan = nan_mask & !wild_nan
+            self.a.mov(false, RAX, cpu(std::mem::offset_of!(Cpu, fpcr)));
+            self.a.test_i(false, RAX, 0x0200_0000);
+            let dn1_ok = self.a.jcc_(NE);
+            self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(3), 0);
+            self.a.test(false, RAX, RAX);
+            let real_ok = self.a.jcc_(E);
+            if half {
+                // DN=0 with real NaN input: x86 VFNMADD231(3.0, a, b) matches ARM except:
+                // 1) a_qnan & b_snan (priority mismatch) -> bail
+                // 2) a_nan -> ARM negates a before NaN selection, so flip sign bit of result.
+                let qbit_k = self.k(if dbl { C::QBITD } else { C::QBITS });
+                let sign_k = self.k(if dbl { C::S64 } else { C::S32 });
+                self.x3i((vp, 1, 0xc2), 3, a, a, 3); // a_nan
+                self.vmovu_store(at(RSP, 64), 3);
+                self.x3(PAND, 0, a, qbit_k);
+                self.x3(eq_op, 0, 0, qbit_k);
+                self.x3(PAND, 0, 0, 3); // a_qnan
+                self.vmovu_store(at(RSP, 80), 0);
+                self.movv(0, b);
+                self.x3i((vp, 1, 0xc2), 3, 0, 0, 3); // b_nan
+                self.x3(PAND, 0, 0, qbit_k);
+                self.x3(eq_op, 0, 0, qbit_k);
+                self.x3(PANDN, 0, 0, 3); // b_snan
+                self.x3(PAND, 0, 0, at(RSP, 80)); // a_qnan & b_snan
+                self.x3(PAND, 0, 0, at(RSP, 16)); // & nan_mask
+                self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(0), 0);
+                self.a.test(false, RAX, RAX);
+                let qsn_ok = self.a.jcc8(E);
+                self.a.alu_i(ADD, true, RSP, frame);
+                let qsn_slow = self.a.jmp_();
+                self.later(vec![qsn_slow]);
+                self.a.to8(qsn_ok);
+                self.vmovu(3, at(RSP, 64)); // a_nan
+                self.x3(PAND, 3, 3, sign_k);
+                self.x3(PXOR, 3, 3, at(RSP, 0));
+                self.vmovu_store(at(RSP, 0), 3);
+            } else {
+                self.a.alu_i(ADD, true, RSP, frame);
+                let real_slow = self.a.jmp_();
+                self.later(vec![real_slow]);
+            }
+            self.a.to(real_ok);
+            // DN=0: patch only wild_nan lanes with wild_k; preserve real_nan lanes (with a_nan sign flipped for half).
+            self.vmovu(0, at(RSP, 32));
+            self.vmovu(3, at(RSP, 0));
+            self.x3(PANDN, 3, 0, 3);
+            self.x3(PAND, 0, 0, wild_k);
+            self.x3(POR, 0, 0, 3);
+            let done_dn0 = self.a.jmp_();
+            self.a.to(dn1_ok);
+            self.x3(PAND, 3, 3, qn_k);
+            self.x3(PAND, 0, 0, wild_k);
+            self.x3(POR, 3, 3, 0); // patch
+            self.vmovu(0, at(RSP, 16)); // nan_mask
+            self.x3(PANDN, 0, 0, at(RSP, 0)); // orig_xmm0 & !nan_mask
+            self.x3(POR, 0, 0, 3);
+            self.a.to(done_dn0);
+            if half {
+                // Save patched_x; compute r_inf = ab_inf ? orig_x : fma(-(a*0.5), b, 1.5).
+                let (half_k, onehalf_k) = if dbl { (self.k(C::HALFD), self.k(C::ONEHALFD)) } else { (self.k(C::HALF), self.k(C::ONEHALF)) };
+                self.vmovu(3, at(RSP, 0)); // orig_x
+                self.vmovu_store(at(RSP, 0), 0); // [0] = patched_x
+                self.vmovu_store(at(RSP, 32), 3); // [32] = orig_x
+                // ab_inf = (|a|==inf) | (|b|==inf)
+                self.x3(PAND, 3, a, abs_k);
+                self.x3i((vp, 1, 0xc2), 3, 3, inf_k, 0);
+                self.vmovu_store(at(RSP, 64), 3);
+                self.movv(0, b);
+                self.x3(PAND, 0, 0, abs_k);
+                self.x3i((vp, 1, 0xc2), 0, 0, inf_k, 0);
+                self.x3(POR, 3, 0, at(RSP, 64));
+                self.vmovu_store(at(RSP, 64), 3); // ab_inf
+                // r_scaled = fma(-(a * 0.5), b, 1.5)
+                self.x3((pre, 1, 0x59), 3, a, half_k);
+                self.movv(0, onehalf_k);
+                self.a.vex(P66, 2, 0xbc, dbl, 0, 3, b, 0);
+                self.vmovu(3, at(RSP, 64)); // ab_inf
+                self.x3(PANDN, 0, 3, 0); // !ab_inf & r_scaled
+                self.x3(PAND, 3, 3, at(RSP, 32)); // ab_inf & orig_x
+                self.x3(POR, 0, 0, 3); // r_inf
+                self.vmovu_store(at(RSP, 32), 0); // [32] = r_inf
+                // Restore patched_x and combined nan|inf mask, then apply * 0.5 + subnormal guard to non-(nan|inf) lanes.
+                self.vmovu(0, at(RSP, 0));
+                self.vmovu(3, at(RSP, 16));
+                self.x3(POR, 3, 3, at(RSP, 48)); // nan_mask | inf_mask
+                self.x3((pre, 1, 0x59), 2, 0, half_k);
+                if self.chk() {
+                    self.x3((pre, 1, 0x58), 1, 2, 2);
+                    self.x3i((vp, 1, 0xc2), 1, 1, 0, 4);
+                    self.x3(PANDN, 1, 3, 1);
+                    self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(1), 0);
+                    self.a.test(false, RAX, RAX);
+                    let sub_ok = self.a.jcc8(E);
+                    self.a.alu_i(ADD, true, RSP, frame);
+                    let sub_slow = self.a.jmp_();
+                    self.later(vec![sub_slow]);
+                    self.a.to8(sub_ok);
+                }
+                self.vmovu(3, at(RSP, 48)); // inf_mask
+                self.x3(PANDN, 0, 3, 2); // !inf_mask & (patched_x * 0.5)
+                self.x3(PAND, 3, 3, at(RSP, 32)); // inf_mask & r_inf
+                self.x3(POR, 0, 0, 3);
+                self.a.alu_i(ADD, true, RSP, frame);
+                let done = self.a.jmp_();
+                self.a.to(ok);
+                self.vzero(3);
+                past_half = Some(done);
+            } else {
+                self.a.alu_i(ADD, true, RSP, frame);
+                self.a.to(ok);
+            }
+        } else {
+            self.check(vec, dbl, if half { 3 } else { 0 });
+        }
+        if half {
+            let k = self.k(if dbl { C::HALFD } else { C::HALF });
+            if self.chk() {
+                // Verify `(r * 0.5) * 2 == r` so subnormal rounding or FTZ falls back to the exact software path.
+                if vec && self.a.avx {
+                    // xmm0 holds r, xmm3 holds nan_mask (0 on fast path).
+                    self.x3((pre, 1, 0x59), 2, 0, k);
+                    self.x3((pre, 1, 0x58), 1, 2, 2);
+                    self.x3i((if dbl { P66 } else { N }, 1, 0xc2), 1, 1, 0, 4);
+                    self.x3(PANDN, 1, 3, 1);
+                    self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(1), 0);
+                    self.a.test(false, RAX, RAX);
+                    let j = self.a.jcc_(NE);
+                    self.later(vec![j]);
+                    self.movv(0, 2);
+                } else {
+                    self.x3((pre, 1, 0x59), 3, 0, k);
+                    self.x3((pre, 1, 0x58), 2, 3, 3);
+                    if vec {
+                        self.x3i((if dbl { P66 } else { N }, 1, 0xc2), 2, 2, 0, 4);
+                        self.a.vex(N, 1, 0x50, false, RAX, 0, Rm::R(2), 0);
+                        self.a.test(false, RAX, RAX);
+                        let j = self.a.jcc_(NE);
+                        self.later(vec![j]);
+                    } else {
+                        self.x2((if dbl { P66 } else { N }, 1, 0x2e), 2, 0);
+                        let j1 = self.a.jcc_(NE);
+                        let j2 = self.a.jcc_(P_);
+                        self.later(vec![j1, j2]);
+                    }
+                    self.movv(0, 3);
+                }
+            } else {
+                self.x3((if dbl { P66 } else { N }, 1, 0x59), 0, 0, k);
+            }
+            if let Some(done) = past_half { self.a.to(done); }
+        }
         if vec { return self.vfin(d, 0, q); }
         self.low(dbl, 0, Rm::R(0));
         self.vput(d, 0, if dbl { 1 } else { 2 });
@@ -650,9 +1080,10 @@ impl Gen {
         self.check(false, dbl, 0);
         self.vput(d, 0, if dbl { 1 } else { 2 });
     }
-    /// The bigger or the smaller; anything that is no number is for the interpreter. With pairs of lanes the operands are in xmm0 and xmm1.
-    fn fminmax(&mut self, vec: bool, dbl: bool, min: bool, pairs: bool, d: usize, n: usize, m: usize, q: bool) {
-        if self.careful { return self.call_slow(); }
+    /// The bigger or the smaller; anything that is no number is for the interpreter unless DN=1 and no traps are enabled (non-NM vector ops).
+    /// With pairs of lanes the operands are in xmm0 and xmm1.
+    fn fminmax(&mut self, vec: bool, dbl: bool, min: bool, num: bool, pairs: bool, d: usize, n: usize, m: usize, q: bool) {
+        if self.careful && !(vec && self.a.avx && !num) { return self.call_slow(); }
         self.clob();
         let pre = match (vec, dbl) { (true, false) => N, (true, true) => P66, (false, false) => PF3, _ => PF2 };
         let (a, b) = if pairs { (0, 1) } else { (self.vs(n, 0), self.vs(m, 1)) };
@@ -662,15 +1093,107 @@ impl Gen {
         self.x3i((pre, 1, 0xc2), 3, a, b, 3);
         if vec { self.x2((N, 1, 0x50), RAX, 3); } else { self.gfromv(false, RAX, 3); }
         if vec && !q { self.a.test_i(false, RAX, 3); } else { self.a.test(false, RAX, RAX); }
-        let j = self.a.jcc_(NE);
-        self.later(vec![j]);
-        // the old form needs xmm3 itself when operands are in the way: here they never are
-        self.x3((pre, 1, op), 2, a, b);
-        if self.a.avx { self.x3((pre, 1, op), 3, b, a); } else { self.movv(3, b); self.a.sse(pre, 1, op, false, 3, a, 0); }
-        self.x3(join, 2, 2, 3);
+        if self.careful {
+            let ok = self.a.jcc_(E);
+            self.a.mov(false, RAX, cpu(std::mem::offset_of!(Cpu, fpcr)));
+            self.a.alu_i(AND, false, RAX, 0x0200_9f00);
+            self.a.alu_i(CMP, false, RAX, 0x0200_0000);
+            let slow = self.a.jcc_(NE);
+            self.later(vec![slow]);
+            self.x3((pre, 1, op), 2, a, b);
+            self.x3((pre, 1, op), 0, b, a);
+            self.x3(join, 2, 2, 0);
+            let qn = self.k(if dbl { C::QNAND } else { C::QNANS });
+            self.x3(PANDN, 2, 3, 2);
+            self.x3(PAND, 3, 3, qn);
+            self.x3(POR, 2, 2, 3);
+            let done = self.a.jmp_();
+            self.a.to(ok);
+            self.x3((pre, 1, op), 2, a, b);
+            self.x3((pre, 1, op), 3, b, a);
+            self.x3(join, 2, 2, 3);
+            self.a.to(done);
+        } else {
+            let j = self.a.jcc_(NE);
+            self.later(vec![j]);
+            // the old form needs xmm3 itself when operands are in the way: here they never are
+            self.x3((pre, 1, op), 2, a, b);
+            if self.a.avx { self.x3((pre, 1, op), 3, b, a); } else { self.movv(3, b); self.a.sse(pre, 1, op, false, 3, a, 0); }
+            self.x3(join, 2, 2, 3);
+        }
         if vec { return self.vfin(d, 2, q); }
         self.low(dbl, 2, Rm::R(2));
         self.vput(d, 2, if dbl { 1 } else { 2 });
+    }
+    /// Fast table lookup for f32 FRECPE/FRSQRTE on normal inputs; special values fall back to the interpreter.
+    fn estimate(&mut self, rsqrt: bool, vec: bool, q: bool, d: usize, n: usize) {
+        let v = self.vs(n, 1);
+        let lanes = if vec { if q { 4 } else { 2 } } else { 1 };
+        self.clob();
+        let mut jumps = Vec::with_capacity(lanes);
+        for k in 0..lanes {
+            self.pextr(2, RAX, v, k as u8);
+            // ±0.0 always maps to ±inf for both FRECPE and FRSQRTE under every FPCR mode.
+            self.a.test_i(false, RAX, 0x7fff_ffff);
+            let nz = self.a.jcc8(NE);
+            self.a.mov(false, RDX, RAX);
+            self.a.alu_i(AND, false, RDX, 0x8000_0000_u32 as i32);
+            self.a.alu_i(OR, false, RDX, 0x7f80_0000);
+            let put = self.a.jmp_();
+            self.a.to8(nz);
+            self.a.mov(false, RCX, RAX);
+            self.a.shift_i(SHR, false, RCX, 23);
+            if rsqrt {
+                // Reject negative, zero, subnormal, infinity, and NaN in one unsigned range check.
+                self.a.lea(false, RDX, at(RCX, -1));
+                self.a.alu_i(CMP, false, RDX, 253);
+                jumps.push(self.a.jcc_(A));
+                self.a.movi(RDX, 380);
+                self.a.alu(SUB, false, RDX, RCX);
+                self.a.shift_i(SHR, false, RDX, 1);
+                self.a.shift_i(SHL, false, RDX, 23);
+                self.a.test_i(false, RCX, 1);
+                let odd = self.a.jcc8(NE);
+                self.a.shift_i(SHR, false, RAX, 15);
+                self.a.alu_i(AND, false, RAX, 0xff);
+                self.a.alu_i(OR, false, RAX, 0x100);
+                let done = self.a.jmp8();
+                self.a.to8(odd);
+                self.a.shift_i(SHR, false, RAX, 16);
+                self.a.alu_i(AND, false, RAX, 0x7f);
+                self.a.alu_i(OR, false, RAX, 0x80);
+                self.a.to8(done);
+                self.a.movi(RCX, crate::a64::fpu::RSQRTE_TAB.as_ptr() as u64);
+            } else {
+                // Keep 1 <= e <= 252 so 253 - e stays strictly normal regardless of FPCR.
+                self.a.alu_i(AND, false, RCX, 0xff);
+                self.a.lea(false, RDX, at(RCX, -1));
+                self.a.alu_i(CMP, false, RDX, 251);
+                jumps.push(self.a.jcc_(A));
+                self.a.movi(RDX, 253);
+                self.a.alu(SUB, false, RDX, RCX);
+                self.a.shift_i(SHL, false, RDX, 23);
+                self.a.mov(false, RCX, RAX);
+                self.a.alu_i(AND, false, RCX, 0x8000_0000_u32 as i32);
+                self.a.alu(OR, false, RDX, RCX);
+                self.a.shift_i(SHR, false, RAX, 15);
+                self.a.alu_i(AND, false, RAX, 0xff);
+                self.a.movi(RCX, crate::a64::fpu::RECPE_TAB.as_ptr() as u64);
+            }
+            self.a.movzx(0, RAX, idx(RCX, RAX, 0, 0));
+            self.a.shift_i(SHL, false, RAX, 15);
+            self.a.alu(OR, false, RDX, RAX);
+            self.a.to(put);
+            if vec { self.a.store(false, at(RSP, k as i32 * 4), RDX); }
+        }
+        self.later(jumps);
+        if vec {
+            if q { self.vmovu(0, at(RSP, 0)); } else { self.x2(MOVQ, 0, at(RSP, 0)); }
+            self.vfin(d, 0, q);
+        } else {
+            self.vfromg(false, 0, RDX);
+            self.vput(d, 0, 2);
+        }
     }
     /// One lane, the way of the vector unit
     fn sreg(&mut self) {
@@ -734,6 +1257,7 @@ impl Gen {
                         self.vput(d, 2, if dbl { 1 } else { 2 });
                     }
                     (0x0b, 1) if sz == 3 => { self.vzero(0); let v = self.vm(n); self.x3(PSUB[3], 0, 0, v); self.vfin(d, 0, false); }
+                    (0x1d, _) if sz == 2 => { self.estimate(u != 0, false, false, d, n); }
                     _ => self.call_slow(),
                 }
                 return;
@@ -1329,7 +1853,7 @@ impl Gen {
                 self.clob();
                 self.trap();
                 self.a.vex(P66, 2, if alt == 0 { 0xb8 } else { 0xbc }, dbl, 0, a, b, 0);
-                self.check(true, dbl, 0);
+                self.check_fma(dbl, v, a, b, alt != 0);
                 self.movv(2, 0);
             }
             (0x1a, 1, 0) => {
@@ -1345,7 +1869,20 @@ impl Gen {
                 if u == 0 { self.trap(); self.x3i((pre, 1, 0xc2), 2, a, b, 0); }
                 else { let k = if alt == 0 { 2 } else { 1 }; self.trap(); self.x3i((pre, 1, 0xc2), 2, b, a, if self.a.avx { k | 0x10 } else { k }); }
             }
-            (0x18 | 0x1e, 0, _) => { if !q { let (a, b) = (self.vm(n), self.vm(m)); self.x2(MOVQ, 0, a); self.x2(MOVQ, 1, b); } return self.fminmax(true, dbl, alt == 1, !q, d, n, m, q) }
+            (0x18 | 0x1e, 0, _) => { if !q { let (a, b) = (self.vm(n), self.vm(m)); self.x2(MOVQ, 0, a); self.x2(MOVQ, 1, b); } return self.fminmax(true, dbl, alt == 1, op == 0x18, !q, d, n, m, q) }
+            (0x1e, 1, _) => {
+                let (a, b) = (self.vs(n, 0), self.vs(m, 1));
+                if q {
+                    self.x3i((pre, 1, 0xc6), 2, a, b, if dbl { 0 } else { 0x88 });
+                    if dbl { self.x3(PUNPCKHQDQ, 1, a, b); } else { self.x3i(SHUFPS, 1, a, b, 0xdd); }
+                    self.movv(0, 2);
+                } else {
+                    self.x3((N, 1, 0x14), 2, a, b);
+                    self.x2i(PSHUFD, 1, 2, 0xee);
+                    self.x2(MOVQ, 0, 2);
+                }
+                return self.fminmax(true, dbl, alt == 1, false, true, d, n, m, q);
+            }
             _ => return self.call_slow(),
         }
         self.vfin(d, 2, q);
@@ -1587,6 +2124,7 @@ impl Gen {
                 self.movv(0, 2);
             }
             (0x0f, _) if sz >= 2 => { let a = self.vs(n, 0); let k = self.k(match (dbl, u) { (false, 0) => C::A32, (true, 0) => C::A64, (false, _) => C::S32, _ => C::S64 }); self.x3(if u == 0 { PAND } else { PXOR }, 0, a, k); }
+            (0x1d, _) if sz == 2 => { self.estimate(u != 0, true, q, d, n); return; }
             (0x1f, 1) if sz >= 2 => { if q { self.movv(0, v); } else { self.x2(MOVQ, 0, v); } if self.careful { self.clob(); } self.trap(); self.x2((if dbl { P66 } else { N }, 1, 0x51), 1, 0); if self.careful { self.check(true, dbl, 1); } self.movv(0, 1); }
             _ => return self.call_slow(),
         }
@@ -1844,7 +2382,7 @@ impl Gen {
                 self.clob();
                 self.trap();
                 self.a.vex(P66, 2, if op == 1 { 0xb8 } else { 0xbc }, dbl, 0, a, Rm::R(2), 0);
-                self.check(true, dbl, 0);
+                self.check_fma(dbl, v, a, Rm::R(2), op != 1);
             }
             return self.vfin(d, 0, q);
         }

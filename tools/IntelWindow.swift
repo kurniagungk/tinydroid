@@ -1,9 +1,43 @@
 import AppKit
 import AVFoundation
+import Metal
+import QuartzCore
+
+private let metalShaderSource = """
+#include <metal_stdlib>
+using namespace metal;
+struct Uniforms { float4 rect; };
+struct VOut { float4 pos [[position]]; float2 uv; };
+vertex VOut vs(uint id [[vertex_id]], constant Uniforms &u [[buffer(0)]]) {
+    float2 p = float2(id & 1, id >> 1);
+    VOut o;
+    o.pos = float4(mix(u.rect.xy, u.rect.zw, p), 0.0, 1.0);
+    o.uv = float2(p.x, 1.0 - p.y);
+    return o;
+}
+fragment float4 fs(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    return float4(tex.sample(s, in.uv).rgb, 1.0);
+}
+"""
+private struct DrawUniforms {
+    var rect: SIMD4<Float>
+}
 
 final class Screen: NSView, NSWindowDelegate {
     var socket: URLSessionWebSocketTask?
     var bitmap: NSBitmapImageRep?
+    var frameWidth = 0
+    var frameHeight = 0
+    var useMetal = false
+    var metalLayer: CAMetalLayer?
+    var metalDevice: MTLDevice?
+    var metalQueue: MTLCommandQueue?
+    var metalPipeline: MTLRenderPipelineState?
+    var metalTextures: [MTLTexture] = []
+    var metalSlot = 0
+    var readers: [MTLCommandBuffer?] = [nil, nil]
+    var currentTexture: MTLTexture?
     let shared: UnsafeMutableRawPointer? = {
         guard let path = ProcessInfo.processInfo.environment["TINYDROID_FRAME"] else { return nil }
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
@@ -17,18 +51,97 @@ final class Screen: NSView, NSWindowDelegate {
     }()
     deinit { if let shared { munmap(shared,16 << 20) } }
     var sharedFrames = 0
-    let audio = AVAudioEngine(), player = AVAudioPlayerNode()
+    lazy var audio = AVAudioEngine()
+    lazy var player = AVAudioPlayerNode()
     let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
     var queued = 0
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
+    func setupMetal() {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let queue = dev.makeCommandQueue(),
+              let lib = try? dev.makeLibrary(source: metalShaderSource, options: nil),
+              let vs = lib.makeFunction(name: "vs"),
+              let fs = lib.makeFunction(name: "fs") else { return }
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vs
+        desc.fragmentFunction = fs
+        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        guard let pipe = try? dev.makeRenderPipelineState(descriptor: desc) else { return }
+        let ml = CAMetalLayer()
+        ml.device = dev
+        ml.pixelFormat = .bgra8Unorm
+        ml.framebufferOnly = true
+        ml.isOpaque = true
+        ml.displaySyncEnabled = false
+        ml.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
+        wantsLayer = true
+        layer = ml
+        metalDevice = dev
+        metalQueue = queue
+        metalPipeline = pipe
+        metalLayer = ml
+        useMetal = true
+    }
+    func ensureTextures(_ w: Int, _ h: Int) -> Bool {
+        guard let dev = metalDevice else { return false }
+        if let t = metalTextures.first, t.width == w, t.height == h { return true }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
+        desc.usage = [.shaderRead]
+        desc.storageMode = .managed
+        guard let t0 = dev.makeTexture(descriptor: desc), let t1 = dev.makeTexture(descriptor: desc) else { return false }
+        metalTextures = [t0, t1]
+        metalSlot = 0
+        return true
+    }
+    func renderMetal() {
+        let tex = currentTexture ?? (metalTextures.isEmpty ? nil : metalTextures[metalSlot])
+        guard useMetal, let ml = metalLayer, let queue = metalQueue, let pipe = metalPipeline,
+              let tex, bounds.width > 0, bounds.height > 0 else { return }
+        let scale = window?.backingScaleFactor ?? 1.0
+        ml.contentsScale = scale
+        let dw = max(1, Int((bounds.width * scale).rounded()))
+        let dh = max(1, Int((bounds.height * scale).rounded()))
+        if Int(ml.drawableSize.width) != dw || Int(ml.drawableSize.height) != dh {
+            ml.drawableSize = CGSize(width: dw, height: dh)
+        }
+        guard let drawable = ml.nextDrawable(), let cmd = queue.makeCommandBuffer() else { return }
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+        let a = area
+        let x0 = Float(a.minX / bounds.width) * 2.0 - 1.0
+        let x1 = Float(a.maxX / bounds.width) * 2.0 - 1.0
+        // Metal clip space Y is up; NSView is flipped (Y down).
+        let y0 = 1.0 - Float(a.maxY / bounds.height) * 2.0
+        let y1 = 1.0 - Float(a.minY / bounds.height) * 2.0
+        var u = DrawUniforms(rect: SIMD4<Float>(x0, y0, x1, y1))
+        enc.setRenderPipelineState(pipe)
+        enc.setVertexBytes(&u, length: MemoryLayout<DrawUniforms>.stride, index: 0)
+        enc.setFragmentTexture(tex, index: 0)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        enc.endEncoding()
+        cmd.present(drawable)
+        readers[metalSlot] = cmd
+        cmd.commit()
+    }
     var area: NSRect {
-        guard let b = bitmap else { return .zero }
-        let scale = min(bounds.width/b.size.width, bounds.height/b.size.height)
-        let w = b.size.width*scale, h = b.size.height*scale
+        let fw = frameWidth > 0 ? CGFloat(frameWidth) : (bitmap?.size.width ?? 0)
+        let fh = frameHeight > 0 ? CGFloat(frameHeight) : (bitmap?.size.height ?? 0)
+        guard fw > 0, fh > 0 else { return .zero }
+        let scale = min(bounds.width/fw, bounds.height/fh)
+        let w = fw*scale, h = fh*scale
         return NSRect(x:(bounds.width-w)/2,y:(bounds.height-h)/2,width:w,height:h)
     }
+    override func layout() {
+        super.layout()
+        if useMetal { renderMetal() }
+    }
     override func draw(_ rect: NSRect) {
+        if useMetal { renderMetal(); return }
         NSColor.black.setFill()
         rect.fill()
         bitmap?.draw(in: area, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
@@ -61,7 +174,10 @@ final class Screen: NSView, NSWindowDelegate {
                 return
             case .success(.data(let d)):
                 if d.count >= 4 && d[0] == 0 && d[1] == 0 { self.sound(d) }
-                else if self.frameData(d) { self.needsDisplay = true; self.send("ok") }
+                else if self.frameData(d) {
+                    self.send("ok")
+                    if self.useMetal { self.renderMetal() } else { self.needsDisplay = true }
+                }
                 else { NSLog("Invalid frame"); s.cancel(); return }
             default: break
             }
@@ -88,20 +204,44 @@ final class Screen: NSView, NSWindowDelegate {
             let h = raw.bindMemory(to:UInt16.self)
             let w = Int(h[0]), height = Int(h[1]), x = Int(h[2]), y = Int(h[3]), width = Int(h[4]), rows = Int(h[5])
             guard w > 0, height > 0, w*height <= 16777216, x+width <= w, y+rows <= height else { return false }
+            let resized = frameWidth != w || frameHeight != height
+            if resized {
+                frameWidth = w; frameHeight = height
+                window?.title = "TinyDroid · Intel   \(w) × \(height)"
+                NSLog("Frame %dx%d",w,height)
+            }
+            if d.count == 12 {
+                guard let shared, w*height <= 4194304, width > 0, rows > 0 else { return false }
+                if useMetal && ensureTextures(w, height) {
+                    let fullFrame = x == 0 && y == 0 && width == w && rows == height
+                    if fullFrame { metalSlot = (metalSlot + 1) & 1 }
+                    readers[metalSlot]?.waitUntilCompleted()
+                    let tex = metalTextures[metalSlot]
+                    let region = MTLRegionMake2D(x, y, width, rows)
+                    let offset = (y * w + x) * 4
+                    tex.replace(region: region, mipmapLevel: 0, withBytes: shared + offset, bytesPerRow: w * 4)
+                    currentTexture = tex
+                    sharedFrames += 1
+                    if sharedFrames == 1 { NSLog("AppKit: shared frame received") }
+                    return true
+                }
+            }
             if bitmap?.pixelsWide != w || bitmap?.pixelsHigh != height {
                 bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:w,pixelsHigh:height,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:w*4,bitsPerPixel:32)
                 guard let pixels = bitmap?.bitmapData else { return false }
                 memset(pixels,0,w*height*4)
-                window?.title = "TinyDroid · Intel   \(w) × \(height)"
-                NSLog("Frame %dx%d",w,height)
             }
             guard let pixels = bitmap?.bitmapData else { return false }
             if d.count == 12 {
                 guard let shared, w*height <= 4194304, width > 0, rows > 0 else { return false }
-                // Keep a private image for redraws after the server receives "ok".
-                for row in y..<(y+rows) {
-                    let offset = (row*w+x)*4
-                    memcpy(pixels+offset, shared+offset, width*4)
+                if x == 0 && width == w {
+                    let offset = y * w * 4
+                    memcpy(pixels + offset, shared + offset, rows * w * 4)
+                } else {
+                    for row in y..<(y+rows) {
+                        let offset = (row*w+x)*4
+                        memcpy(pixels+offset, shared+offset, width*4)
+                    }
                 }
                 sharedFrames += 1
                 if sharedFrames == 1 { NSLog("AppKit: shared frame received") }
@@ -124,14 +264,25 @@ final class Screen: NSView, NSWindowDelegate {
                     col += count; i += words
                 }
             }
-            return i == src.count
+            guard i == src.count else { return false }
+            if useMetal && ensureTextures(w, height) {
+                readers[metalSlot]?.waitUntilCompleted()
+                let tex = metalTextures[metalSlot]
+                let region = MTLRegionMake2D(x, y, width, rows)
+                let offset = (y * w + x) * 4
+                tex.replace(region: region, mipmapLevel: 0, withBytes: pixels + offset, bytesPerRow: w * 4)
+                currentTexture = tex
+            }
+            return true
         }
     }
     func point(_ event: NSEvent) -> String? {
-        guard let b = bitmap, area.width > 0 else { return nil }
+        let fw = frameWidth > 0 ? frameWidth : (bitmap?.pixelsWide ?? 0)
+        let fh = frameHeight > 0 ? frameHeight : (bitmap?.pixelsHigh ?? 0)
+        guard fw > 0, fh > 0, area.width > 0 else { return nil }
         let p = convert(event.locationInWindow,from:nil)
-        let x = max(0,min(b.pixelsWide-1,Int((p.x-area.minX)*b.size.width/area.width)))
-        let y = max(0,min(b.pixelsHigh-1,Int((p.y-area.minY)*b.size.height/area.height)))
+        let x = max(0,min(fw-1,Int((p.x-area.minX)*CGFloat(fw)/area.width)))
+        let y = max(0,min(fh-1,Int((p.y-area.minY)*CGFloat(fh)/area.height)))
         return "\(x) \(y)"
     }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -168,7 +319,7 @@ final class Screen: NSView, NSWindowDelegate {
     @objc func key(_ sender: NSMenuItem) { tap(sender.tag) }
     func tap(_ k: Int) { send("k 0 \(k) 0"); send("k 1 \(k) 0") }
     @objc func turnScreen() { send("turn") }
-    @objc func reconnect() { socket?.cancel(); bitmap = nil; connect() }
+    @objc func reconnect() { socket?.cancel(); bitmap = nil; currentTexture = nil; connect() }
     override func keyDown(with e: NSEvent) {
         if let k = [53:4,36:66,51:67,48:61,123:21,124:22,125:20,126:19][Int(e.keyCode)] { tap(k) }
         else if !e.modifierFlags.contains(.command), let text = e.characters { send("x "+text) }
@@ -199,6 +350,7 @@ window.delegate = screen
 window.center()
 window.makeKeyAndOrderFront(nil)
 window.makeFirstResponder(screen)
+screen.setupMetal()
 let menu = NSMenu()
 let commands = NSMenu()
 let root = NSMenuItem()

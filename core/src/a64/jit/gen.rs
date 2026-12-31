@@ -27,7 +27,7 @@ pub const VHOSTS: [u8; 12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 /// rbp is this far into `Cpu`, so that short distances reach all of x.
 pub const BIAS: i32 = 128;
 const fn off(o: usize) -> i32 { o as i32 - BIAS }
-fn cpu(o: usize) -> Mem { at(RBP, off(o)) }
+pub(super) fn cpu(o: usize) -> Mem { at(RBP, off(o)) }
 /// Where register r is in `Cpu`; 31 is the stack pointer.
 fn slot(r: usize) -> Mem { cpu(if r == 31 { offset_of!(Cpu, sp) } else { offset_of!(Cpu, x) + r * 8 }) }
 pub fn vslot(r: usize) -> Mem { cpu(offset_of!(Cpu, v) + r * 16) }
@@ -43,7 +43,7 @@ pub fn goal(a: &mut Asm, far: u64) {
     a.jmp_r(idx(RDX, RCX, 2, 8));
 }
 /// Bits of an address that say where it is in the table of the goals looked for last
-pub const NEAR: i32 = 0x1ffc;
+pub const NEAR: i32 = 0xfffc;
 /// Code that is there once: where it starts.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stubs { pub enter: u64, pub leave: u64, pub miss: u64, pub intp: u64, pub brk: u64, pub disp: u64, pub far: u64, pub fsave: u64, pub fsaver: u64, pub slow: u64, pub pool: u64 }
@@ -79,7 +79,7 @@ pub struct Unit { pub code: Vec<u8>, pub lo: u64, pub hi: u64, /* guest address,
 pub struct Trap { pub at: u32, pub pc: u64, pub fl: Fl, /* registers of this machine, by their places in HOSTS and then VHOSTS, that `Cpu` does not know about */ pub dirty: u32 }
 
 pub struct Gen {
-    pub a: Asm, pub s: Stubs, pub careful: bool, pub fma: bool, /* threads of the program run at the same time: what an Arm promises about shared memory counts */ many: bool, /* some of this would have to be made in another way for them */ lone: bool,
+    pub a: Asm, pub s: Stubs, pub careful: bool, pub odd_fp: bool, pub fma: bool, /* threads of the program run at the same time: what an Arm promises about shared memory counts */ many: bool, /* some of this would have to be made in another way for them */ lone: bool,
     map: [u8; 32], vmap: [u8; 32],
     ins: Vec<Ins>, bl: Vec<Block>, outs: Vec<Out>, traps: Vec<Trap>, slow: Vec<u32>,
     lo: u64,
@@ -115,7 +115,7 @@ fn point(i: u32) -> bool {
 
 pub fn unit(entry: u64, look: &mut dyn Look, s: &Stubs, at: u64, cpuhas: (bool, bool, bool), careful: bool, all: bool, greedy: bool, many: bool) -> Option<Unit> {
     let p = Plan::new(entry, look, all, greedy, (&HOSTS, &VHOSTS), CLEAN)?;
-    let mut g = Gen { a: Asm::new(at, cpuhas.0, cpuhas.1), s: *s, careful, fma: cpuhas.2, many, lone: false, map: p.map, vmap: p.vmap, ins: p.ins, bl: p.bl, outs: vec![], traps: vec![], slow: vec![], lo: p.lo, pc: 0, i: 0, hot: 0, st: CLEAN, need: 0, keep: 0, dirty: (0, 0), at: 0, end: 0, skip: 0, done: vec![], out: !0, held: [None; 4], r_st: vec![], r_ld: vec![], r_slow: vec![], fix: vec![], links: vec![], odd: vec![], fresh: 0 };
+    let mut g = Gen { a: Asm::new(at, cpuhas.0, cpuhas.1), s: *s, careful, odd_fp: false, fma: cpuhas.2, many, lone: false, map: p.map, vmap: p.vmap, ins: p.ins, bl: p.bl, outs: vec![], traps: vec![], slow: vec![], lo: p.lo, pc: 0, i: 0, hot: 0, st: CLEAN, need: 0, keep: 0, dirty: (0, 0), at: 0, end: 0, skip: 0, done: vec![], out: !0, held: [None; 4], r_st: vec![], r_ld: vec![], r_slow: vec![], fix: vec![], links: vec![], odd: vec![], fresh: 0 };
     g.a.temps = true;
     Some(g.unit())
 }
@@ -157,7 +157,21 @@ impl Gen {
                 let f = self.ins[at + q].f;
                 self.need = l[q];
                 self.keep = if f.fw == 15 { 0 } else { l[q] };
-                if q + 1 < n || f.k == K::Op { self.one(f); let e = self.a.len(); for x in self.odd[self.fresh..].iter_mut() { x.2 = e; } if self.fresh < self.odd.len() { self.a.forget(); self.fresh = self.odd.len(); } } else { self.last(k, f); }
+                if q + 1 < n || f.k == K::Op {
+                    let odd_fp = self.ins[at + q].odd_fp && !self.careful;
+                    if odd_fp && (!self.a.avx || !self.fma) {
+                        self.odd_fp = false;
+                        self.call_slow();
+                    } else {
+                        self.odd_fp = odd_fp;
+                        if odd_fp { self.a.sse(N, 1, 0xae, false, 2, cpu(std::mem::offset_of!(Cpu, mx0)), 0); }
+                        self.one(f);
+                        if odd_fp { self.a.sse(N, 1, 0xae, false, 2, cpu(std::mem::offset_of!(Cpu, mx)), 0); self.odd_fp = false; }
+                    }
+                    let e = self.a.len();
+                    for x in self.odd[self.fresh..].iter_mut() { x.2 = e; }
+                    if self.fresh < self.odd.len() { self.a.forget(); self.fresh = self.odd.len(); }
+                } else { self.last(k, f); }
                 self.dirty.0 |= f.w as u64 & self.gmask();
                 self.dirty.1 |= f.vw & self.vmask();
             }

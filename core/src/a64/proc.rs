@@ -47,7 +47,7 @@ pub struct Proc {
     pub path: u64,
     /// Executable.artMethod, once native code has asked for that field: what it points to is a readable method record
     pub art_method: u64,
-    pub ctx: HashMap<u32, Box<Ctx>>, // by VM thread
+    pub ctx: crate::vm::Map<u32, Box<Ctx>>, // by VM thread
     pub ready: bool,
     pub scs: bool, /* where a thread's shadow stack got less room than it asked for */ short: std::collections::HashSet<u64>, pub tls: (u8, u32), /* the JNIEnv of the main thread, the table of functions that all begin with, and those of threads that are over */ pub env: u64, pub table: u64, pub envs: Vec<u64>, pub jvm: u64, pub ret: u64, pub park: u64,
     pub sigs: HashMap<u32, [u64; 4]>, pub sigret: u64, pub linker: (u64, u64),
@@ -889,14 +889,24 @@ fn futex(vm: &mut Vm, c: &mut Ctx, a: &[u64; 6]) -> NRes {
 }
 pub fn wake_futex(vm: &mut Vm, addr: u64, n: u32) -> u64 {
     let mut k = 0;
-    let mut ids = vec![];
-    let (mut out, mut in_) = (0, 0);
-    for t in vm.threads.iter_mut().flatten() { if k < n && t.wait == Wait::Futex(addr) { t.wait = Wait::None; t.wake_at = u64::MAX; t.signaled = true; k += 1; ids.push(t.id); if t.out { out += 1; } else if in_ == 0 { in_ = t.id; } } }
+    let mut stack = [0u32; 8];
+    let mut extra = Vec::new();
+    let (mut out, mut in_, mut has_main) = (0, 0, false);
+    for t in vm.threads.iter_mut().flatten() {
+        if k < n && t.wait == Wait::Futex(addr) {
+            t.wait = Wait::None; t.wake_at = u64::MAX; t.signaled = true;
+            if (k as usize) < stack.len() { stack[k as usize] = t.id; } else { extra.push(t.id); }
+            k += 1;
+            if t.id == vm.main_tid { has_main = true; }
+            if t.out { out += 1; } else if in_ == 0 { in_ = t.id; }
+        }
+    }
     // who is woken goes next, on the hand it belongs to
-    if in_ != 0 { vm.handed(in_); if ids.contains(&vm.main_tid) { vm.woke(vm.main_tid); } }
+    if in_ != 0 { vm.handed(in_); if has_main { vm.woke(vm.main_tid); } }
     crate::hands::woken(vm, out, in_ != 0);
     let p = vm.proc();
-    for i in ids { if let Some(c) = p.ctx.get_mut(&i) { if c.pend != Pend::None { c.pend = Pend::Futex(true); } } }
+    let n_stack = (k as usize).min(stack.len());
+    for &i in stack[..n_stack].iter().chain(extra.iter()) { if let Some(c) = p.ctx.get_mut(&i) { if c.pend != Pend::None { c.pend = Pend::Futex(true); } } }
     (k + super::child::wake(vm, addr, n - k)) as u64
 }
 /// Runs a thread that native code created: the body of tinydroid.Sys.nativeThread.

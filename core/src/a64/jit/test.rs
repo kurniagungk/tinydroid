@@ -800,3 +800,394 @@ fn indexed_offset() {
         }
     }
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn rsqrts_careful() {
+    let _g = start(false);
+    let mut l = Lab::new();
+    let f32s: [u32; 9] = [
+        0.0f32.to_bits(), (-0.0f32).to_bits(), 1.0f32.to_bits(), 1.5f32.to_bits(),
+        2.0f32.to_bits(), 3.0f32.to_bits(), f32::MIN_POSITIVE.to_bits(),
+        (f32::MIN_POSITIVE * 0.5).to_bits(), f32::MAX.to_bits(),
+    ];
+    let f64s: [u64; 8] = [
+        0.0f64.to_bits(), (-0.0f64).to_bits(), 1.0f64.to_bits(), 1.5f64.to_bits(),
+        2.0f64.to_bits(), 3.0f64.to_bits(), f64::MIN_POSITIVE.to_bits(), f64::MAX.to_bits(),
+    ];
+    let ops = [
+        (0x0ea2_fc20u32, false), // 2s
+        (0x4ea2_fc20u32, false), // 4s
+        (0x4ee2_fc20u32, true),  // 2d
+        (0x5ea2_fc20u32, false), // s
+        (0x5ee2_fc20u32, true),  // d
+    ];
+    for fpcr in [0u32, 1 << 25, 1 << 24, (1 << 25) | (1 << 24), (1 << 24) | (1 << 22), (1 << 25) | (2 << 22), 3 << 22] {
+        for &(op, dbl) in &ops {
+            let mut c = Cpu::default();
+            c.fpcr = fpcr;
+            c.sp = l.base;
+            if dbl {
+                for (i, &a) in f64s.iter().enumerate() {
+                    let b = f64s[(i * 3 + 1) % f64s.len()];
+                    c.v[1] = [a, b];
+                    c.v[2] = [b, a];
+                    check(&mut l, &c, &[op, HLT], 100, &format!("rsqrts {op:#x} fpcr={fpcr:#x} {i}"));
+                }
+            } else {
+                for (i, &a) in f32s.iter().enumerate() {
+                    let b = f32s[(i * 2 + 1) % f32s.len()];
+                    let c0 = f32s[(i + 3) % f32s.len()];
+                    let d0 = f32s[(i + 5) % f32s.len()];
+                    c.v[1] = [(a as u64) | ((b as u64) << 32), (c0 as u64) | ((d0 as u64) << 32)];
+                    c.v[2] = [(b as u64) | ((a as u64) << 32), (d0 as u64) | ((c0 as u64) << 32)];
+                    check(&mut l, &c, &[op, HLT], 100, &format!("rsqrts {op:#x} fpcr={fpcr:#x} {i}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn estimate_exact() {
+    let _g = start(false);
+    let mut l = Lab::new();
+    let f32s: [u32; 16] = [
+        0.0f32.to_bits(), (-0.0f32).to_bits(), 1.0f32.to_bits(), (-1.0f32).to_bits(),
+        0.5f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits(), 9.0f32.to_bits(),
+        f32::from_bits(1 << 23).to_bits(),        // e=1 min normal
+        f32::from_bits(252 << 23).to_bits(),      // e=252
+        f32::from_bits(253 << 23).to_bits(),      // e=253
+        f32::from_bits(254 << 23).to_bits(),      // e=254
+        f32::from_bits(1).to_bits(),              // subnormal
+        f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(), f32::NAN.to_bits(),
+    ];
+    let ops = [
+        0x5ea1_d820u32, // frecpe s0, s1
+        0x0ea1_d820u32, // frecpe v0.2s, v1.2s
+        0x4ea1_d820u32, // frecpe v0.4s, v1.4s
+        0x7ea1_d820u32, // frsqrte s0, s1
+        0x2ea1_d820u32, // frsqrte v0.2s, v1.2s
+        0x6ea1_d820u32, // frsqrte v0.4s, v1.4s
+    ];
+    for fpcr in [0u32, 1 << 25, 1 << 24, (1 << 25) | (1 << 24), (1 << 24) | (1 << 22)] {
+        for &op in &ops {
+            let mut c = Cpu::default();
+            c.fpcr = fpcr;
+            c.sp = l.base;
+            for (i, &a) in f32s.iter().enumerate() {
+                let b = f32s[(i + 1) % f32s.len()];
+                let d0 = f32s[(i + 5) % f32s.len()];
+                let e0 = f32s[(i + 9) % f32s.len()];
+                c.v[1] = [(a as u64) | ((b as u64) << 32), (d0 as u64) | ((e0 as u64) << 32)];
+                check(&mut l, &c, &[op, HLT], 100, &format!("est {op:#x} fpcr={fpcr:#x} {i}"));
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn dn_nan_vec_exact() {
+    let _g = start(false);
+    let mut l = Lab::new();
+    let f32s: [u32; 14] = [
+        0.0f32.to_bits(), (-0.0f32).to_bits(), 1.0f32.to_bits(), (-2.5f32).to_bits(),
+        3.0f32.to_bits(), f32::MIN_POSITIVE.to_bits(), f32::from_bits(1).to_bits(),
+        f32::MAX.to_bits(), f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(),
+        0x7fc0_0001, 0xffc0_0042, 0x7f80_0001, 0xff80_0007,
+    ];
+    let f64s: [u64; 10] = [
+        0.0f64.to_bits(), (-0.0f64).to_bits(), 1.0f64.to_bits(), (-2.5f64).to_bits(),
+        f64::MIN_POSITIVE.to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits(),
+        0x7ff8_0000_0000_0001, 0xfff8_0000_0000_0042, 0x7ff0_0000_0000_0001,
+    ];
+    // (encoding, dbl)
+    let ops: &[(u32, bool)] = &[
+        (0x6e22_dc20, false), // fmul v0.4s, v1.4s, v2.4s
+        (0x2e22_dc20, false), // fmul v0.2s, v1.2s, v2.2s
+        (0x6e62_dc20, true),  // fmul v0.2d, v1.2d, v2.2d
+        (0x4e22_d420, false), // fadd v0.4s, v1.4s, v2.4s
+        (0x4ea2_d420, false), // fsub v0.4s, v1.4s, v2.4s
+        (0x6e22_fc20, false), // fdiv v0.4s, v1.4s, v2.4s
+        (0x6ea1_f820, false), // fsqrt v0.4s, v1.4s
+        (0x4e22_cc20, false), // fmla v0.4s, v1.4s, v2.4s
+        (0x4ea2_cc20, false), // fmls v0.4s, v1.4s, v2.4s
+        (0x4f82_1020, false), // fmla v0.4s, v1.4s, v2.s[0]
+        (0x4f82_5020, false), // fmls v0.4s, v1.4s, v2.s[0]
+        (0x4f82_9020, false), // fmul v0.4s, v1.4s, v2.s[0]
+    ];
+    for fpcr in [0u32, 1 << 25, 1 << 24, (1 << 25) | (1 << 24), (1 << 25) | (1 << 22), (1 << 25) | (2 << 22), (1 << 25) | (3 << 22), (1 << 25) | (1 << 8)] {
+        for &(op, dbl) in ops {
+            let mut c = Cpu::default();
+            c.fpcr = fpcr;
+            c.sp = l.base;
+            c.pc = l.at;
+            if dbl {
+                for i in 0..f64s.len() {
+                    let j = (i * 3 + 1) % f64s.len();
+                    let k = (i * 5 + 2) % f64s.len();
+                    c.v[0] = [f64s[k], f64s[(k + 1) % f64s.len()]];
+                    c.v[1] = [f64s[i], f64s[j]];
+                    c.v[2] = [f64s[j], f64s[i]];
+                    check(&mut l, &c, &[op, HLT], 100, &format!("dn_nan {op:#x} fpcr={fpcr:#x} {i}"));
+                }
+            } else {
+                for i in 0..f32s.len() {
+                    let pack = |o: usize| (f32s[(i + o) % f32s.len()] as u64) | ((f32s[(i + o + 1) % f32s.len()] as u64) << 32);
+                    c.v[0] = [pack(5), pack(7)];
+                    c.v[1] = [pack(0), pack(2)];
+                    c.v[2] = [pack(4), pack(9)];
+                    check(&mut l, &c, &[op, HLT], 100, &format!("dn_nan {op:#x} fpcr={fpcr:#x} {i}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn step_wild_dn_exact() {
+    let _g = start(false);
+    let mut l = Lab::new();
+    let f32s: [u32; 12] = [
+        0.0f32.to_bits(), (-0.0f32).to_bits(), 1.5f32.to_bits(), 2.0f32.to_bits(),
+        f32::MIN_POSITIVE.to_bits(), f32::from_bits(1).to_bits(), f32::MAX.to_bits(),
+        f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(),
+        0x7fc0_0001, 0xffc0_0042, 0x7f80_0001,
+    ];
+    let f64s: [u64; 10] = [
+        0.0f64.to_bits(), (-0.0f64).to_bits(), 1.5f64.to_bits(), 2.0f64.to_bits(),
+        f64::MIN_POSITIVE.to_bits(), f64::from_bits(1).to_bits(),
+        f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits(),
+        0x7ff8_0000_0000_0001, 0x7ff0_0000_0000_0001,
+    ];
+    let ops: &[(u32, bool)] = &[
+        (0x0e22_fc20, false), // frecps v0.2s
+        (0x4e22_fc20, false), // frecps v0.4s
+        (0x4e62_fc20, true),  // frecps v0.2d
+        (0x0ea2_fc20, false), // frsqrts v0.2s
+        (0x4ea2_fc20, false), // frsqrts v0.4s
+        (0x4ee2_fc20, true),  // frsqrts v0.2d
+    ];
+    for fpcr in [0u32, 1 << 25, 1 << 24, (1 << 25) | (1 << 24), (1 << 25) | (1 << 22), (1 << 25) | (1 << 8)] {
+        for &(op, dbl) in ops {
+            let mut c = Cpu::default();
+            c.fpcr = fpcr;
+            c.sp = l.base;
+            c.pc = l.at;
+            if dbl {
+                for i in 0..f64s.len() {
+                    for j in 0..f64s.len() {
+                        c.v[1] = [f64s[i], f64s[j]];
+                        c.v[2] = [f64s[j], f64s[i]];
+                        check(&mut l, &c, &[op, HLT], 100, &format!("step_wild {op:#x} fpcr={fpcr:#x} {i},{j}"));
+                    }
+                }
+            } else {
+                for i in 0..f32s.len() {
+                    for j in 0..f32s.len() {
+                        let a = f32s[i] as u64;
+                        let b = f32s[j] as u64;
+                        let a2 = f32s[(i + 5) % f32s.len()] as u64;
+                        let b2 = f32s[(j + 7) % f32s.len()] as u64;
+                        c.v[1] = [a | (a2 << 32), b | (a << 32)];
+                        c.v[2] = [b | (b2 << 32), a2 | (b2 << 32)];
+                        check(&mut l, &c, &[op, HLT], 100, &format!("step_wild {op:#x} fpcr={fpcr:#x} {i},{j}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn fmaxp_fminp_exact() {
+    let _g = start(false);
+    let mut l = Lab::new();
+    let f32s: [u32; 12] = [
+        0.0f32.to_bits(), (-0.0f32).to_bits(), 1.0f32.to_bits(), (-1.0f32).to_bits(),
+        3.5f32.to_bits(), (-7.25f32).to_bits(), f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(),
+        0x7fc0_0001, 0xffc0_0042, 0x7f80_0001, f32::from_bits(1).to_bits(),
+    ];
+    let f64s: [u64; 10] = [
+        0.0f64.to_bits(), (-0.0f64).to_bits(), 1.0f64.to_bits(), (-1.0f64).to_bits(),
+        3.5f64.to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits(),
+        0x7ff8_0000_0000_0001, 0xfff8_0000_0000_0042, 0x7ff0_0000_0000_0001,
+    ];
+    let ops: &[(u32, bool)] = &[
+        (0x2e22_f420, false), // fmaxp v0.2s, v1.2s, v2.2s
+        (0x6e22_f420, false), // fmaxp v0.4s, v1.4s, v2.4s
+        (0x6e62_f420, true),  // fmaxp v0.2d, v1.2d, v2.2d
+        (0x2ea2_f420, false), // fminp v0.2s, v1.2s, v2.2s
+        (0x6ea2_f420, false), // fminp v0.4s, v1.4s, v2.4s
+        (0x6ee2_f420, true),  // fminp v0.2d, v1.2d, v2.2d
+        (0x0e22_f420, false), // fmax v0.2s
+        (0x4e22_f420, false), // fmax v0.4s
+        (0x4ea2_f420, false), // fmin v0.4s
+        (0x4e22_c420, false), // fmaxnm v0.4s
+        (0x4ea2_c420, false), // fminnm v0.4s
+    ];
+    for fpcr in [0u32, 1 << 25, 1 << 24, (1 << 25) | (1 << 24), (1 << 25) | (1 << 8)] {
+        for &(op, dbl) in ops {
+            let mut c = Cpu::default();
+            c.fpcr = fpcr;
+            c.sp = l.base;
+            c.pc = l.at;
+            if dbl {
+                for i in 0..f64s.len() {
+                    let j = (i * 3 + 1) % f64s.len();
+                    c.v[1] = [f64s[i], f64s[j]];
+                    c.v[2] = [f64s[j], f64s[(i + 2) % f64s.len()]];
+                    check(&mut l, &c, &[op, HLT], 100, &format!("fmaxp {op:#x} fpcr={fpcr:#x} {i}"));
+                }
+            } else {
+                for i in 0..f32s.len() {
+                    let pack = |o: usize| (f32s[(i + o) % f32s.len()] as u64) | ((f32s[(i + o + 1) % f32s.len()] as u64) << 32);
+                    c.v[1] = [pack(0), pack(3)];
+                    c.v[2] = [pack(1), pack(5)];
+                    check(&mut l, &c, &[op, HLT], 100, &format!("fmaxp {op:#x} fpcr={fpcr:#x} {i}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn odd_fp_exact() {
+    let _g = start(false);
+    let mut l = Lab::new();
+    let f32s: [u32; 12] = [
+        0.0f32.to_bits(), (-0.0f32).to_bits(), 1.5f32.to_bits(), (-2.0f32).to_bits(),
+        f32::MIN_POSITIVE.to_bits(), f32::from_bits(1).to_bits(), f32::MAX.to_bits(),
+        f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(),
+        0x7fc0_0001, 0xffc0_0042, 0x7f80_0001, // QNaN+, QNaN-, SNaN+
+    ];
+    let f64s: [u64; 10] = [
+        0.0f64.to_bits(), (-0.0f64).to_bits(), 1.5f64.to_bits(), f64::MAX.to_bits(),
+        f64::MIN_POSITIVE.to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits(),
+        0x7ff8_0000_0000_0001, 0xfff8_0000_0000_0042, 0x7ff0_0000_0000_0001,
+    ];
+    let ops: &[(u32, bool)] = &[
+        (0x6e22_dc20, false), // fmul v0.4s, v1.4s, v2.4s
+        (0x6e62_dc20, true),  // fmul v0.2d, v1.2d, v2.2d
+        (0x4e22_d420, false), // fadd v0.4s, v1.4s, v2.4s
+        (0x4ea2_d420, false), // fsub v0.4s, v1.4s, v2.4s
+        (0x6e22_fc20, false), // fdiv v0.4s, v1.4s, v2.4s
+        (0x4e22_fc20, false), // frecps v0.4s, v1.4s, v2.4s
+        (0x4ea2_fc20, false), // frsqrts v0.4s, v1.4s, v2.4s
+        (0x4e62_fc20, true),  // frecps v0.2d, v1.2d, v2.2d
+        (0x4ee2_fc20, true),  // frsqrts v0.2d, v1.2d, v2.2d
+        (0x4f82_1020, false), // fmla v0.4s, v1.4s, v2.s[0]
+        (0x4f82_9020, false), // fmul v0.4s, v1.4s, v2.s[0]
+        (0x4e22_e420, false), // fcmeq v0.4s, v1.4s, v2.4s
+        (0x6e22_e420, false), // fcmge v0.4s, v1.4s, v2.4s
+        (0x6ea2_e420, false), // fcmgt v0.4s, v1.4s, v2.4s
+    ];
+    for fpcr in [0u32, 1 << 25, 1 << 24, (1 << 25) | (1 << 24), (1 << 25) | (1 << 22), 1 << 22, 1 << 8] {
+        for &(op, dbl) in ops {
+            l.put(&[op, HLT]);
+            let jst = jit().unwrap();
+            jst.forget(l.at, l.at + 16384);
+            (jst.odd, jst.calm, jst.more) = (HashMap::new(), None, false);
+            jst.odd.insert(l.at, 1 << 30);
+            jst.greedy = false;
+            let mut c = Cpu::default();
+            c.fpcr = fpcr;
+            c.sp = l.base;
+            c.pc = l.at;
+            let pairs = if dbl { f64s.len() } else { f32s.len() };
+            for i in 0..pairs {
+                for j in 0..pairs {
+                    if dbl {
+                        c.v[0] = [f64s[(i + 2) % pairs], f64s[(j + 3) % pairs]];
+                        c.v[1] = [f64s[i], f64s[j]];
+                        c.v[2] = [f64s[j], f64s[i]];
+                    } else {
+                        let p = |a: usize, b: usize| (f32s[a % pairs] as u64) | ((f32s[b % pairs] as u64) << 32);
+                        c.v[0] = [p(i + 1, j + 2), p(i + 3, j + 4)];
+                        c.v[1] = [p(i, j), p(i + 5, j + 7)];
+                        c.v[2] = [p(j, i), p(j + 1, i + 3)];
+                    }
+                    let mut a = c.clone();
+                    let sa = a.interpret(100_000).0;
+                    let mut b = c.clone();
+                    let sb = run(&mut b, 100).0;
+                    let d = differ(&a, &b);
+                    assert!(d.is_empty() && sa == sb, "odd_fp {op:#x} fpcr={fpcr:#x} {i},{j}: sa={sa:?} sb={sb:?}\n{d}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn fma_dn0_and_rsqrts_inf_exact() {
+    let _g = start(false);
+    let mut l = Lab::new();
+    let f32s: [u32; 12] = [
+        0.0f32.to_bits(), (-0.0f32).to_bits(), 1.0f32.to_bits(), 2.0f32.to_bits(),
+        (-2.0f32).to_bits(), 1.0e20f32.to_bits(), f32::MAX.to_bits(), f32::MIN_POSITIVE.to_bits(),
+        f32::from_bits(1).to_bits(), f32::INFINITY.to_bits(), 0x7fc0_0001, 0x7f80_0001,
+    ];
+    let f64s: [u64; 10] = [
+        0.0f64.to_bits(), (-0.0f64).to_bits(), 2.0f64.to_bits(), (-2.0f64).to_bits(),
+        1.0e200f64.to_bits(), f64::MAX.to_bits(), f64::MIN_POSITIVE.to_bits(),
+        f64::INFINITY.to_bits(), 0x7ff8_0000_0000_0001, 0x7ff0_0000_0000_0001,
+    ];
+    let ops: &[(u32, bool)] = &[
+        (0x4ea2_fc20, false), // frsqrts v0.4s, v1.4s, v2.4s
+        (0x4ee2_fc20, true),  // frsqrts v0.2d, v1.2d, v2.2d
+        (0x0f82_1020, false), // fmla v0.2s, v1.2s, v2.s[0]
+        (0x4f82_1020, false), // fmla v0.4s, v1.4s, v2.s[0]
+        (0x4f82_5020, false), // fmls v0.4s, v1.4s, v2.s[0]
+        (0x4e22_cc20, false), // fmla v0.4s, v1.4s, v2.4s
+        (0x4ea2_cc20, false), // fmls v0.4s, v1.4s, v2.4s
+        (0x4e62_cc20, true),  // fmla v0.2d, v1.2d, v2.2d
+        (0x4ee2_cc20, true),  // fmls v0.2d, v1.2d, v2.2d
+        (0x4fc2_1020, true),  // fmla v0.2d, v1.2d, v2.d[0]
+    ];
+    for fpcr in [0u32, 1 << 24, 1 << 25, (1 << 25) | (1 << 24), 1 << 22, 2 << 22, 3 << 22, 1 << 8] {
+        for &(op, dbl) in ops {
+            l.put(&[op, HLT]);
+            let jst = jit().unwrap();
+            jst.forget(l.at, l.at + 16384);
+            (jst.odd, jst.calm, jst.more) = (HashMap::new(), None, false);
+            jst.odd.insert(l.at, 1 << 30);
+            jst.greedy = false;
+            let mut c = Cpu::default();
+            c.fpcr = fpcr;
+            c.sp = l.base;
+            c.pc = l.at;
+            let n = if dbl { f64s.len() } else { f32s.len() };
+            for i in 0..n {
+                for j in 0..n {
+                    for k in [0usize, 10, 11] {
+                        if dbl {
+                            let ki = k % n;
+                            c.v[0] = [f64s[ki], f64s[(ki + 1) % n]];
+                            c.v[1] = [f64s[i], f64s[(i + 3) % n]];
+                            c.v[2] = [f64s[j], f64s[(j + 5) % n]];
+                        } else {
+                            let ki = k % n;
+                            let p = |a: usize, b: usize| (f32s[a % n] as u64) | ((f32s[b % n] as u64) << 32);
+                            c.v[0] = [p(ki, ki + 2), p(ki + 5, ki + 8)];
+                            c.v[1] = [p(i, i + 3), p(i + 6, i + 9)];
+                            c.v[2] = [p(j, j + 1), p(j + 4, j + 7)];
+                        }
+                        let mut a = c.clone();
+                        let sa = a.interpret(100_000).0;
+                        let mut b = c.clone();
+                        let sb = run(&mut b, 100).0;
+                        let d = differ(&a, &b);
+                        assert!(d.is_empty() && sa == sb, "fma_rsqrts {op:#x} fpcr={fpcr:#x} {i},{j},{k}: sa={sa:?} sb={sb:?}\n{d}");
+                    }
+                }
+            }
+        }
+    }
+}

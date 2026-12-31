@@ -138,22 +138,66 @@ fn soft_fma(t: Fmt, a: u64, n: u64, m: u64, half: i32, zero: Option<u64>, c: u32
 
 // ---- operations: the quick way if nothing is unusual ----
 fn isnan(d: bool, v: u64) -> bool { if d { f64::from_bits(v).is_nan() } else { f32::from_bits(v as u32).is_nan() } }
-macro_rules! two { ($n:ident $s:ident |$x:ident, $y:ident| $e:expr) => { #[inline] pub fn $n(d: bool, a: u64, b: u64, c: u32) -> u64 { let r = if d { let ($x, $y) = (f64::from_bits(a), f64::from_bits(b)); ($e).to_bits() } else { let ($x, $y) = (f32::from_bits(a as u32), f32::from_bits(b as u32)); ($e).to_bits() as u64 }; if c & CARE != 0 || isnan(d, r) { $s(fmt(d), a, b, c) } else { r } } } }
+#[inline] fn plain64(x: f64) -> bool { x.is_normal() || x == 0.0 }
+#[inline] fn plain32(x: f32) -> bool { x.is_normal() || x == 0.0 }
+// FZ tests tininess before rounding, so a rounded minimum normal needs the software path.
+#[inline] fn fast64(r: f64, c: u32) -> bool { plain64(r) && (c & FZ == 0 || r.abs() != f64::MIN_POSITIVE) }
+#[inline] fn fast32(r: f32, c: u32) -> bool { plain32(r) && (c & FZ == 0 || r.abs() != f32::MIN_POSITIVE) }
+macro_rules! two { ($n:ident $s:ident |$x:ident, $y:ident| $e:expr) => { #[inline] pub fn $n(d: bool, a: u64, b: u64, c: u32) -> u64 {
+    if c & CARE == 0 {
+        let r = if d { let ($x, $y) = (f64::from_bits(a), f64::from_bits(b)); ($e).to_bits() } else { let ($x, $y) = (f32::from_bits(a as u32), f32::from_bits(b as u32)); ($e).to_bits() as u64 };
+        if !isnan(d, r) { return r; }
+    } else if c & !(DN | FZ) == 0 {
+        if d { let ($x, $y) = (f64::from_bits(a), f64::from_bits(b)); if plain64($x) && plain64($y) { let r = $e; if fast64(r, c) { return r.to_bits(); } } }
+        else { let ($x, $y) = (f32::from_bits(a as u32), f32::from_bits(b as u32)); if plain32($x) && plain32($y) { let r = $e; if fast32(r, c) { return r.to_bits() as u64; } } }
+    }
+    $s(fmt(d), a, b, c)
+} } }
 two! { add soft_add |x, y| x + y }
 two! { sub soft_sub |x, y| x - y }
 two! { mul soft_mul |x, y| x * y }
 two! { div soft_div |x, y| x / y }
-pub fn sqrt(d: bool, a: u64, c: u32) -> u64 { let r = if d { f64::from_bits(a).sqrt().to_bits() } else { f32::from_bits(a as u32).sqrt().to_bits() as u64 }; if c & CARE != 0 || isnan(d, r) { soft_sqrt(fmt(d), a, c) } else { r } }
+pub fn sqrt(d: bool, a: u64, c: u32) -> u64 {
+    if c & CARE == 0 {
+        let r = if d { f64::from_bits(a).sqrt().to_bits() } else { f32::from_bits(a as u32).sqrt().to_bits() as u64 };
+        if !isnan(d, r) { return r; }
+    } else if c & !(DN | FZ) == 0 {
+        if d { let x = f64::from_bits(a); if plain64(x) { let r = x.sqrt(); if plain64(r) { return r.to_bits(); } } }
+        else { let x = f32::from_bits(a as u32); if plain32(x) { let r = x.sqrt(); if plain32(r) { return r.to_bits() as u64; } } }
+    }
+    soft_sqrt(fmt(d), a, c)
+}
 /// a + n * m
 pub fn fma(d: bool, n: u64, m: u64, a: u64, c: u32) -> u64 {
-    let r = if d { f64::from_bits(n).mul_add(f64::from_bits(m), f64::from_bits(a)).to_bits() } else { f32::from_bits(n as u32).mul_add(f32::from_bits(m as u32), f32::from_bits(a as u32)).to_bits() as u64 };
-    if c & CARE != 0 || isnan(d, r) { soft_fma(fmt(d), a, n, m, 0, None, c) } else { r }
+    if c & CARE == 0 {
+        let r = if d { f64::from_bits(n).mul_add(f64::from_bits(m), f64::from_bits(a)).to_bits() } else { f32::from_bits(n as u32).mul_add(f32::from_bits(m as u32), f32::from_bits(a as u32)).to_bits() as u64 };
+        if !isnan(d, r) { return r; }
+    } else if c & !(DN | FZ) == 0 {
+        if d { let (x, y, z) = (f64::from_bits(n), f64::from_bits(m), f64::from_bits(a)); if plain64(x) && plain64(y) && plain64(z) { let r = x.mul_add(y, z); if fast64(r, c) { return r.to_bits(); } } }
+        else { let (x, y, z) = (f32::from_bits(n as u32), f32::from_bits(m as u32), f32::from_bits(a as u32)); if plain32(x) && plain32(y) && plain32(z) { let r = x.mul_add(y, z); if fast32(r, c) { return r.to_bits() as u64; } } }
+    }
+    soft_fma(fmt(d), a, n, m, 0, None, c)
 }
 pub fn neg(d: bool, a: u64) -> u64 { a ^ 1 << fmt(d).sign() }
 pub fn abs(d: bool, a: u64) -> u64 { a & !(1 << fmt(d).sign()) }
 fn value(d: bool, a: u64) -> f64 { if d { f64::from_bits(a) } else { f32::from_bits(a as u32) as f64 } }
 /// The bigger one (`max`) or the smaller one. With `num` a number is preferred to what is quietly none.
 pub fn best(d: bool, a: u64, b: u64, max: bool, num: bool, c: u32) -> u64 {
+    if c & !(DN | FZ) == 0 {
+        if d {
+            let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+            if plain64(x) && plain64(y) {
+                if x == 0.0 && y == 0.0 { let (na, nb) = (a >> 63 != 0, b >> 63 != 0); return D.zero(if max { na && nb } else { na || nb }); }
+                return if (x > y) == max { a } else { b };
+            }
+        } else {
+            let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+            if plain32(x) && plain32(y) {
+                if x == 0.0 && y == 0.0 { let (na, nb) = (a >> 31 != 0, b >> 31 != 0); return S.zero(if max { na && nb } else { na || nb }); }
+                return if (x > y) == max { a } else { b };
+            }
+        }
+    }
     let t = fmt(d);
     let (mut a, mut b) = (a, b);
     let (x, y) = (open(t, a, c), open(t, b, c));
@@ -173,8 +217,42 @@ pub fn cmp(d: bool, a: u64, b: u64, c: u32) -> u32 {
 /// Product, where infinity times nothing is two
 pub fn mulx(d: bool, a: u64, b: u64, c: u32) -> u64 { let t = fmt(d); let (x, y) = (open(t, a, c), open(t, b, c)); if matches!((x.k, y.k), (K::Inf, K::Zero) | (K::Zero, K::Inf)) { return t.of(if x.neg != y.neg { -2. } else { 2. }); } mul(d, a, b, c) }
 /// 2 - a * b and (3 - a * b) / 2, rounded once
-pub fn recps(d: bool, a: u64, b: u64, c: u32) -> u64 { let t = fmt(d); soft_fma(t, t.of(2.), neg(d, a), b, 0, Some(t.of(2.)), c) }
-pub fn rsqrts(d: bool, a: u64, b: u64, c: u32) -> u64 { let t = fmt(d); soft_fma(t, t.of(3.), neg(d, a), b, 1, Some(t.of(1.5)), c) }
+pub fn recps(d: bool, a: u64, b: u64, c: u32) -> u64 {
+    if c & !(DN | FZ) == 0 {
+        if d {
+            let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+            if (x.is_normal() || x == 0.0) && (y.is_normal() || y == 0.0) {
+                let r = (-x).mul_add(y, 2.0);
+                if r.is_normal() || r == 0.0 { return r.to_bits(); }
+            }
+        } else {
+            let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+            if (x.is_normal() || x == 0.0) && (y.is_normal() || y == 0.0) {
+                let r = (-x).mul_add(y, 2.0);
+                if r.is_normal() || r == 0.0 { return r.to_bits() as u64; }
+            }
+        }
+    }
+    let t = fmt(d); soft_fma(t, t.of(2.), neg(d, a), b, 0, Some(t.of(2.)), c)
+}
+pub fn rsqrts(d: bool, a: u64, b: u64, c: u32) -> u64 {
+    if c & !(DN | FZ) == 0 {
+        if d {
+            let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+            if (x.is_normal() || x == 0.0) && (y.is_normal() || y == 0.0) {
+                let r = (-x).mul_add(y, 3.0);
+                if r.is_finite() && (r == 0.0 || r.abs() >= f64::MIN_POSITIVE * 2.0) { return (r * 0.5).to_bits(); }
+            }
+        } else {
+            let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+            if (x.is_normal() || x == 0.0) && (y.is_normal() || y == 0.0) {
+                let r = (-x).mul_add(y, 3.0);
+                if r.is_finite() && (r == 0.0 || r.abs() >= f32::MIN_POSITIVE * 2.0) { return (r * 0.5).to_bits() as u64; }
+            }
+        }
+    }
+    let t = fmt(d); soft_fma(t, t.of(3.), neg(d, a), b, 1, Some(t.of(1.5)), c)
+}
 /// From one format to another
 pub fn convert(from: Fmt, to: Fmt, v: u64, odd: bool, c: u32) -> u64 {
     let x = open(from, v, c);
@@ -248,9 +326,13 @@ pub fn recpe(d: bool, a: u64, c: u32) -> u64 {
 }
 /// `guess` for every start (they are all below 512), worked out once instead of walking up to a thousand steps each time
 const GUESSES: [u16; 512] = { let mut t = [0u16; 512]; let mut a = 0u64; while a < 512 { let x = if a < 256 { a * 2 + 1 } else { (a >> 1 << 1) + 1 << 1 }; let mut b = 512u64; while x * (b + 1) * (b + 1) < 1 << 28 { b += 1; } t[a as usize] = ((b + 1) / 2) as u16; a += 1; } t };
+/// Truncated 8-bit mantissa table for `rsqrte` fast paths.
+pub static RSQRTE_TAB: [u8; 512] = { let mut t = [0u8; 512]; let mut i = 0; while i < 512 { t[i] = (GUESSES[i] & 0xff) as u8; i += 1; } t };
 fn guess(a: u64) -> u64 { if a < 512 { return GUESSES[a as usize] as u64; } let a = if a < 256 { a * 2 + 1 } else { (a >> 1 << 1) + 1 << 1 }; let mut b = 512; while a * (b + 1) * (b + 1) < 1 << 28 { b += 1; } (b + 1) / 2 }
 /// `(2^19 / (2s + 1) + 1) / 2` for every `s` that `recpe` and `urecpe` ask with (256..512), worked out once instead of dividing each time
 const RECG: [u32; 512] = { let mut t = [0u32; 512]; let mut s = 0u64; while s < 512 { t[s as usize] = (((1u64 << 19) / (2 * s + 1) + 1) / 2) as u32; s += 1; } t };
+/// Truncated 8-bit mantissa table for `recpe` fast paths (indexed by `s - 256`).
+pub static RECPE_TAB: [u8; 256] = { let mut t = [0u8; 256]; let mut i = 0; while i < 256 { t[i] = (RECG[256 + i] & 0xff) as u8; i += 1; } t };
 fn recpg(s: u64) -> u64 { if s < 512 { RECG[s as usize] as u64 } else { ((1u64 << 19) / (2 * s + 1) + 1) / 2 } }
 /// First guess for 1 / sqrt(a)
 pub fn rsqrte(d: bool, a: u64, c: u32) -> u64 {
@@ -281,4 +363,73 @@ mod tests {
     fn guess_table() { for a in 0..512 { assert_eq!(guess(a), slow(a), "guess({a})"); } }
     #[test]
     fn recg_table() { for s in 0..512u64 { assert_eq!(super::recpg(s), ((1u64 << 19) / (2 * s + 1) + 1) / 2, "recpg({s})"); } }
+    #[test]
+    fn recps_rsqrts_exact() {
+        let f32s: [f32; 14] = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.0, 3.0, 1e-20, 1e20, f32::MIN_POSITIVE, f32::MAX, f32::INFINITY, f32::NAN];
+        let f64s: [f64; 14] = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.0, 3.0, 1e-100, 1e100, f64::MIN_POSITIVE, f64::MAX, f64::INFINITY, f64::NAN];
+        for c in [0, super::FZ, super::DN, super::FZ | super::DN, 1 << 22] {
+            for &a in &f32s { for &b in &f32s {
+                let (ab, bb) = (a.to_bits() as u64, b.to_bits() as u64);
+                assert_eq!(super::recps(false, ab, bb, c), super::soft_fma(super::S, super::S.of(2.), super::neg(false, ab), bb, 0, Some(super::S.of(2.)), c), "recps f32 {a} {b} {c:#x}");
+                assert_eq!(super::rsqrts(false, ab, bb, c), super::soft_fma(super::S, super::S.of(3.), super::neg(false, ab), bb, 1, Some(super::S.of(1.5)), c), "rsqrts f32 {a} {b} {c:#x}");
+            } }
+            for &a in &f64s { for &b in &f64s {
+                let (ab, bb) = (a.to_bits(), b.to_bits());
+                assert_eq!(super::recps(true, ab, bb, c), super::soft_fma(super::D, super::D.of(2.), super::neg(true, ab), bb, 0, Some(super::D.of(2.)), c), "recps f64 {a} {b} {c:#x}");
+                assert_eq!(super::rsqrts(true, ab, bb, c), super::soft_fma(super::D, super::D.of(3.), super::neg(true, ab), bb, 1, Some(super::D.of(1.5)), c), "rsqrts f64 {a} {b} {c:#x}");
+            } }
+        }
+    }
+    #[test]
+    fn fz_before_rounding() {
+        for (dbl, min, below_one, sign) in [
+            (false, 0x0080_0000, 0x3f7f_ffff, 1u64 << 31),
+            (true, 0x0010_0000_0000_0000, 0x3fef_ffff_ffff_ffff, 1u64 << 63),
+        ] {
+            for neg in [0, sign] {
+                for c in [super::FZ, super::FZ | super::DN] {
+                    assert_eq!(super::mul(dbl, min | neg, below_one, c), neg);
+                    assert_eq!(super::fma(dbl, min | neg, below_one, 0, c), neg);
+                    assert_eq!(super::mul(dbl, min | neg, below_one, super::DN), min | neg);
+                }
+            }
+        }
+    }
+    #[test]
+    fn fast_dn_fz_exact() {
+        let f32s: [f32; 15] = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.0, 3.0, 1e-20, 1e20, f32::MIN_POSITIVE, f32::from_bits(1), f32::MAX, f32::INFINITY, f32::NAN];
+        let f64s: [f64; 15] = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.0, 3.0, 1e-100, 1e100, f64::MIN_POSITIVE, f64::from_bits(1), f64::MAX, f64::INFINITY, f64::NAN];
+        for c in [0, super::FZ, super::DN, super::FZ | super::DN, 1 << 22] {
+            for &a in &f32s {
+                let ab = a.to_bits() as u64;
+                assert_eq!(super::sqrt(false, ab, c), super::soft_sqrt(super::S, ab, c), "sqrt f32 {a} {c:#x}");
+                for &b in &f32s {
+                    let bb = b.to_bits() as u64;
+                    assert_eq!(super::add(false, ab, bb, c), super::soft_add(super::S, ab, bb, c), "add f32 {a} {b} {c:#x}");
+                    assert_eq!(super::sub(false, ab, bb, c), super::soft_sub(super::S, ab, bb, c), "sub f32 {a} {b} {c:#x}");
+                    assert_eq!(super::mul(false, ab, bb, c), super::soft_mul(super::S, ab, bb, c), "mul f32 {a} {b} {c:#x}");
+                    assert_eq!(super::div(false, ab, bb, c), super::soft_div(super::S, ab, bb, c), "div f32 {a} {b} {c:#x}");
+                    assert_eq!(super::fma(false, ab, bb, ab, c), super::soft_fma(super::S, ab, ab, bb, 0, None, c), "fma f32 {a} {b} {c:#x}");
+                    for (max, num) in [(false, false), (true, false), (false, true), (true, true)] {
+                        // Normal/zero inputs do not depend on rounding mode, so compare against RMode=1 which bypasses the fast path.
+                        if super::plain32(a) && super::plain32(b) && c & !(super::DN | super::FZ) == 0 {
+                            assert_eq!(super::best(false, ab, bb, max, num, c), super::best(false, ab, bb, max, num, c | (1 << 22)), "best f32 {a} {b} {max} {num} {c:#x}");
+                        }
+                    }
+                }
+            }
+            for &a in &f64s {
+                let ab = a.to_bits();
+                assert_eq!(super::sqrt(true, ab, c), super::soft_sqrt(super::D, ab, c), "sqrt f64 {a} {c:#x}");
+                for &b in &f64s {
+                    let bb = b.to_bits();
+                    assert_eq!(super::add(true, ab, bb, c), super::soft_add(super::D, ab, bb, c), "add f64 {a} {b} {c:#x}");
+                    assert_eq!(super::sub(true, ab, bb, c), super::soft_sub(super::D, ab, bb, c), "sub f64 {a} {b} {c:#x}");
+                    assert_eq!(super::mul(true, ab, bb, c), super::soft_mul(super::D, ab, bb, c), "mul f64 {a} {b} {c:#x}");
+                    assert_eq!(super::div(true, ab, bb, c), super::soft_div(super::D, ab, bb, c), "div f64 {a} {b} {c:#x}");
+                    assert_eq!(super::fma(true, ab, bb, ab, c), super::soft_fma(super::D, ab, ab, bb, 0, None, c), "fma f64 {a} {b} {c:#x}");
+                }
+            }
+        }
+    }
 }

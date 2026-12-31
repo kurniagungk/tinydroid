@@ -69,7 +69,8 @@ fn mach_ns() -> u64 {
     static RATIO: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     let base = *BASE.get_or_init(|| unsafe { libc::mach_absolute_time() });
     let (num, den) = *RATIO.get_or_init(|| unsafe { let mut t = libc::mach_timebase_info_data_t { numer: 0, denom: 0 }; libc::mach_timebase_info(&mut t); (t.numer as u64, t.denom as u64) });
-    ((unsafe { libc::mach_absolute_time() } - base) as u128 * num as u128 / den as u128) as u64
+    let dt = unsafe { libc::mach_absolute_time() }.wrapping_sub(base);
+    if num == den { dt } else { (dt as u128 * num as u128 / den as u128) as u64 }
 }
 impl Host for H {
     fn turned(&mut self, w: i32, h: i32) { match &mut self.view { View::Nowhere => {} View::Front(f) => f.borrow_mut().turned(w, h), #[cfg(windows)] View::Window => os::window::turned(w, h) } }
@@ -80,8 +81,12 @@ impl Host for H {
     fn show(&mut self, all: &IRect, part: &IRect, px: &[u8], stride: usize, _more: bool) { match &self.view { View::Nowhere => {} View::Front(f) => f.borrow_mut().show(all, part, px, stride, _more), #[cfg(windows)] View::Window => os::window::show(all, part, px, stride, _more) } }
     #[cfg(windows)]
     fn kept(&mut self, w: i32, h: i32, moving: bool) -> Option<Sheets> { if let View::Window = self.view { os::window::kept(w, h, moving) } else { None } }
+    #[cfg(target_os = "macos")]
+    fn kept(&mut self, w: i32, h: i32, moving: bool) -> Option<Sheets> { match &mut self.view { View::Front(f) => f.borrow_mut().kept(w, h, moving), _ => None } }
     #[cfg(windows)]
     fn there(&mut self, changed: &[IRect]) { if let View::Window = self.view { os::window::there(changed) } }
+    #[cfg(target_os = "macos")]
+    fn there(&mut self, changed: &[IRect]) { if let View::Front(f) = &mut self.view { f.borrow_mut().there(changed); } }
     #[cfg(windows)]
     fn way(&mut self, n: u32) -> String { if let View::Window = self.view { os::window::way(n) } else { String::new() } }
     #[cfg(windows)]

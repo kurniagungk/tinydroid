@@ -20,8 +20,29 @@ fn leaf_end(t: u64, look: &mut dyn Look) -> Option<u64> {
 }
 /// `S`: what the back end wants to remember about a place where a block starts
 pub struct Block<S> { /* flags needed by whom its ways out lead to */ pub ask: [u8; 2], pub pc: u64, pub at: usize, pub n: usize, pub w: u32, /* where the last instruction leads: elsewhere, and to what follows */ pub to: [Option<usize>; 2], pub canon: bool, pub head: u32, pub entry: bool, /* flags somebody still needs at its start */ pub need: u8, pub dirty: (u64, u32), /* registers that must hold what the guest has in them when it starts */ pub live: (u64, u32), /* general registers that somebody may read after it */ pub out: u32, pub state: S, pub lab: usize }
-pub struct Ins { pub i: u32, pub f: Info }
+pub struct Ins { pub i: u32, pub f: Info, pub odd_fp: bool }
 pub struct Plan<S> { pub ins: Vec<Ins>, pub bl: Vec<Block<S>>, pub map: [u8; 32], pub vmap: [u8; 32], pub lo: u64, clean: S }
+
+/// Vector FP instructions that can stay inline with masked MXCSR (`PLAIN`) instead of blacklisting to `call_slow`.
+fn vec_fp_guard(i: u32) -> bool {
+    let q = i >> 30 & 1 != 0;
+    let u = i >> 29 & 1;
+    let sz = i >> 22 & 3;
+    let dbl = sz & 1 != 0;
+    match i >> 24 {
+        0x0e | 0x2e | 0x4e | 0x6e => {
+            if i >> 21 & 1 == 0 || i >> 10 & 1 == 0 || (dbl && !q) { return false; }
+            let op = i >> 11 & 31;
+            let alt = sz >> 1;
+            matches!((op, u, alt), (0x1a, 0, _) | (0x1a, 1, _) | (0x1b, 1, 0) | (0x1f, 1, 0) | (0x1f, 0, _) | (0x19, 0, _) | (0x1c, 0, 0) | (0x1c, 1, _) | (0x1d, 1, _))
+        }
+        0x0f | 0x2f | 0x4f | 0x6f => {
+            if i >> 10 & 1 != 0 || u != 0 || sz < 2 || (sz == 3 && !q) { return false; }
+            matches!(i >> 12 & 15, 1 | 5 | 9)
+        }
+        _ => false,
+    }
+}
 
 impl<S: Copy> Plan<S> {
     /// `hosts`: the registers of this machine that there are, general ones and vectors. `clean`: what is remembered about a place that is reached in several ways
@@ -49,8 +70,12 @@ impl<S: Copy> Plan<S> {
                 if m.contains_key(&pc) || m.len() >= MOST { break; }
                 let i = match look.word(pc) { Some(i) => i, None => { if pc == entry { return None; } break } };
                 let mut f = info(i, pc);
-                if look.odd(pc) { f.slow = true; }
-                m.insert(pc, Ins { i, f });
+                let mut odd_fp = false;
+                if look.odd(pc) {
+                    if cfg!(target_arch = "x86_64") && vec_fp_guard(i) { odd_fp = true; }
+                    else { f.slow = true; }
+                }
+                m.insert(pc, Ins { i, f, odd_fp });
                 let next = pc + 4;
                 let near = |t: u64| (t.wrapping_sub(entry) as i64).unsigned_abs() < 65536;
                 match f.k {

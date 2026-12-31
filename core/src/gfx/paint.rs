@@ -251,7 +251,7 @@ thread_local! { static BAND: RefCell<Band> = Default::default(); }
 pub struct Through(());
 impl Drop for Through { fn drop(&mut self) { super::again::end(); let _ = BAND.try_with(|b| { let mut b = b.borrow_mut(); b.of = 0; if b.b.len() > 2 * PART * PAGE { b.b = vec![]; } }); } }
 /// Where line `v` begins, of `n` that are read together, in a photo at `px` whose lines take `st` bytes; `up`: the next ones that are asked for lie above.
-fn through(px: &[u8], v: usize, n: usize, st: usize, up: bool) -> *const u8 {
+pub(super) fn through(px: &[u8], v: usize, n: usize, st: usize, up: bool) -> *const u8 {
     BAND.with(|b| {
         let b = &mut *b.borrow_mut();
         let from = px[v * st..].as_ptr();
