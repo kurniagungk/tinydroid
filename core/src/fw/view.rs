@@ -95,8 +95,15 @@ pub fn veiled(vm: &Vm) -> Option<String> {
 /// Ask for a compositor pass at the next frame.
 pub fn rt_schedule(vm: &mut Vm) {
     let l = vm.ext.fw.main_looper;
-    if l == 0 || vm.ext.fw.rt_at != 0 { return; }
-    let at = super::pulse::next(vm);
+    if l == 0 { return; }
+    let now = vm.host.now();
+    // In game mode, compose immediately once we are at or past the target frame interval instead of waiting for the next grid beat.
+    let immediate = vm.ext.fw.game && vm.ext.fw.screen.wait == 0 && now >= vm.ext.fw.pulse.shown().saturating_add(vm.ext.fw.pulse.every());
+    if vm.ext.fw.rt_at != 0 {
+        if !(immediate && vm.ext.fw.rt_at > now) { return; }
+        vm.ext.fw.loopers[l as usize].timers.retain(|t| t.1 != 0);
+    }
+    let at = if immediate { now } else { super::pulse::next(vm) };
     vm.ext.fw.rt_at = at;
     vm.ext.fw.loopers[l as usize].timers.push((at, 0));
     for t in vm.threads.iter_mut().flatten() { if t.wait == Wait::Poll(l) && t.wake_at > at { t.wake_at = at; } }

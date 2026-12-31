@@ -201,7 +201,7 @@ const S3TC: &[(&str, &[i32])] = &[("GL_EXT_texture_compression_s3tc", &[0x83f0, 
 const MANY: usize = 256;
 /// Contexts with the same objects. Each of them says which buffer pixels are read into at the moment.
 #[derive(Default)]
-pub struct Group { ctxs: RefCell<Vec<(u64, Rc<Cell<u32>>)>>, /* a context of our own, and its framebuffer object: nobody else's settings are in the way */ own: Cell<(u64, u32)>, /* frames go to the window by themselves */ direct: Cell<bool>, /* memory for frames: name, size, format */ spare: RefCell<Vec<(u32, i32, i32, u32)>>, /* buffers for finished frames, and their size */ pool: RefCell<Vec<(u32, usize)>>, shots: RefCell<Vec<Weak<Shot>>>, /* textures of videos */ ext: RefCell<std::collections::HashSet<u32>>, /* shaders that look at videos: their text, what they call them */ sh: RefCell<HashMap<u32, (String, Vec<String>)>>, /* the same for programs: name and place */ pr: RefCell<HashMap<u32, Vec<(String, i32)>>>, /* one texture that stands for another one */ same: RefCell<HashMap<u32, u32>>, /* what lies above the picture in the window */ over: RefCell<Over> }
+pub struct Group { ctxs: RefCell<Vec<(u64, Rc<Cell<u32>>)>>, /* a context of our own, and its framebuffer object: nobody else's settings are in the way */ own: Cell<(u64, u32)>, /* frames go to the window by themselves */ direct: Cell<bool>, /* memory for frames: name, size, format */ spare: RefCell<Vec<(u32, i32, i32, u32)>>, /* buffers for finished frames, and their size */ pool: RefCell<Vec<(u32, usize)>>, /* previous frame PBO held for async readback in game mode */ prev: RefCell<Option<(u32, usize, i32, i32)>>, shots: RefCell<Vec<Weak<Shot>>>, /* textures of videos */ ext: RefCell<std::collections::HashSet<u32>>, /* shaders that look at videos: their text, what they call them */ sh: RefCell<HashMap<u32, (String, Vec<String>)>>, /* the same for programs: name and place */ pr: RefCell<HashMap<u32, Vec<(String, i32)>>>, /* one texture that stands for another one */ same: RefCell<HashMap<u32, u32>>, /* what lies above the picture in the window */ over: RefCell<Over> }
 impl Group {
     /// Some context of these has to be the current one, no matter which. The buffer that is bound in it for reading
     /// Our own context is the current one; its framebuffer object
@@ -224,7 +224,10 @@ pub struct Gpu { h: u64, g: Rc<Group>, /* memory of surfaces, and the framebuffe
 impl Drop for Gpu {
     fn drop(&mut self) {
         let d = card();
-        if self.g.ctxs.borrow().len() == 1 { for s in self.g.shots.borrow_mut().drain(..) { if let Some(s) = s.upgrade() { s.fetch(); } } }
+        if self.g.ctxs.borrow().len() == 1 {
+            for s in self.g.shots.borrow_mut().drain(..) { if let Some(s) = s.upgrade() { s.fetch(); } }
+            if let Some((b, ..)) = self.g.prev.borrow_mut().take() { d.now(self.h); d.glDeleteBuffers(1, &b); }
+        }
         self.g.ctxs.borrow_mut().retain(|c| c.0 != self.h);
         if self.g.ctxs.borrow().is_empty() && self.g.own.get().0 != 0 { d.now(0); d.drv.destroy(self.g.own.replace((0, 0)).0); }
         if d.cur == self.h { d.now(0); }
@@ -325,7 +328,7 @@ impl Shot {
             let o = p.wrapping_offset(y as isize * stride + r[0] as isize * f.size() as isize);
             unsafe { match f {
                 F::Rgba8 if !solid => std::ptr::copy_nonoverlapping(s.as_ptr(), o as *mut u32, s.len()),
-                F::Rgba8 => for (o, v) in std::slice::from_raw_parts_mut(o as *mut u32, s.len()).iter_mut().zip(s) { *o = v | 0xff00_0000; },
+                F::Rgba8 => crate::gfx::fit::copy_opaque_bytes(std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4), std::slice::from_raw_parts_mut(o, s.len() * 4)),
                 _ => for (o, v) in std::slice::from_raw_parts_mut(o as *mut u16, s.len()).iter_mut().zip(s) { *o = ((v & 0xf8) << 8 | (v >> 5 & 0x7e0) | (v >> 19 & 0x1f)) as u16; },
             } }
         }
@@ -459,6 +462,29 @@ pub fn swap(c: &mut Context, s: &SurfaceRc, win: bool) -> Shown {
     d.glBindBuffer(0x88eb, c.packb);
     d.plain(true, &c.pack, 0, true);
     d.glFlush();
+    let (buf, size) = if game() {
+        let mut prev = g.g.prev.borrow_mut();
+        match prev.take() {
+            Some((pb, psize, pw, ph)) if (pw, ph, psize) == (q.w, q.h, n) => { *prev = Some((buf, size, q.w, q.h)); (pb, psize) }
+            Some((pb, psize, ..)) => { g.g.pool.borrow_mut().push((pb, psize)); (buf, size) }
+            None => {
+                // Prime the previous-frame slot so subsequent frames overlap GPU readback with CPU work.
+                let mut pbuf = 0;
+                d.plain(true, &c.pack, 0, false);
+                d.glGenBuffers(1, &mut pbuf);
+                d.glBindBuffer(0x88eb, pbuf);
+                d.glBufferData(0x88eb, n as isize, std::ptr::null(), 0x88e1);
+                if bound != f { d.glBindFramebuffer(0x8ca8, f); }
+                d.glReadPixels(0, 0, q.w, q.h, 0x1908, 0x1401, std::ptr::null_mut());
+                if bound != f { d.glBindFramebuffer(0x8ca8, bound); }
+                d.glBindBuffer(0x88eb, c.packb);
+                d.plain(true, &c.pack, 0, true);
+                d.glFlush();
+                *prev = Some((pbuf, n, q.w, q.h));
+                (buf, size)
+            }
+        }
+    } else { (buf, size) };
     let s = Rc::new(Shot { g: g.g.clone(), col: 0, f: 0, sync: Cell::new(0), buf, size, w: q.w, h: q.h, at: Cell::new(std::ptr::null()), all: Default::default() });
     let mut l = g.g.shots.borrow_mut();
     l.retain(|s| s.strong_count() > 0);

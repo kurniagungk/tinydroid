@@ -257,7 +257,7 @@ impl Window {
         for (y, l) in px.chunks_exact(stride).take(part.h() as usize).enumerate() {
             let to = f.row(((part.t as usize + y) * w as usize + part.l as usize) * 4, n * 4);
             // red and blue change places
-            if stride >= n * 4 { for (t, p) in to.chunks_exact_mut(4).zip(l.chunks_exact(4)) { let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]); t.copy_from_slice(&(v.swap_bytes() >> 8 | 0xff00_0000).to_le_bytes()); } }
+            if stride >= n * 4 { tinydroid_core::gfx::fit::opaque_bgra(l, to); }
             else { for (t, p) in to.chunks_exact_mut(4).zip(l.chunks_exact(2)) { let v = tinydroid_core::gfx::paint::from565(p[0] as u32 | (p[1] as u32) << 8); t.copy_from_slice(&(v.swap_bytes() >> 8 | 0xff00_0000).to_le_bytes()); } }
         }
         if part.b < all.b { return; }

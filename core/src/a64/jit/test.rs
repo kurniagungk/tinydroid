@@ -659,3 +659,105 @@ fn left_over() {
     v.sort_by_key(|x| std::cmp::Reverse(x.0));
     for (n, i) in v { println!("left {n} {i:08x}"); }
 }
+
+/// cargo test ... bench_calls -- --ignored --nocapture
+#[test]
+#[ignore]
+fn bench_calls() {
+    let _g = start(false);
+    let n = 30_000_000u64;
+    let (add, addi, subs, ret, hlt) = (0x8b02_0000u32, 0x9100_0400u32, 0xf100_0421u32, 0xd65f_03c0u32, 0xd440_0000u32);
+    let bl = |d: u32| 0x9400_0000 | d;
+    let bne = |d: i32| 0x5400_0001 | ((d as u32 & 0x7ffff) << 5);
+    for (name, code) in [
+        ("inlined by hand", vec![add, addi, subs, bne(-3), hlt]),
+        ("one call", vec![bl(4), subs, bne(-2), hlt, add, addi, ret]),
+        ("two calls, same function", vec![bl(5), bl(4), subs, bne(-3), hlt, add, addi, ret]),
+    ] {
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let mut l = Lab::new();
+            l.put(&code);
+            let j = jit().unwrap();
+            j.flush();
+            j.stubs();
+            slowly(OFTEN);
+            unsafe { EXACT = false; }
+            let mut c = Cpu::default();
+            (c.x[1], c.x[2], c.pc) = (n, 3, l.at);
+            let t = std::time::Instant::now();
+            while run(&mut c, 1_000_000).0 == Stop::Budget {}
+            best = best.min(t.elapsed().as_secs_f64());
+            let calls = if name.starts_with("two") { 2 } else { 1 };
+            assert_eq!(c.x[0], n * calls * 4);
+        }
+        println!("{name}: {:.2} ns per turn", best * 1e9 / n as f64);
+        println!("{}", jit().unwrap().report());
+        for u in jit().unwrap().units() { println!("unit {} instructions {}..{}, {} bytes", "", (u.0 & 0xfff) / 4, (u.1 & 0xfff) / 4, u.3.len()); if std::env::var("DUMP").is_ok() && u.3.len() > 200 { std::fs::write("/tmp/u.bin", &u.3).unwrap(); } }
+    }
+}
+
+/// Calls of small functions that become part of the caller's unit: before and behind the caller, up to three callers, flags that
+/// cross the call and the return, a function that changes where it goes back to, memory, and slices of any size.
+#[test]
+fn leaf_calls() {
+    let _g = start(false);
+    let mut r = Rng(env("SEED", 0x5151_7777_1234_9999) | 1);
+    let mut l = Lab::new();
+    let nop = 0xd503_201fu32;
+    let bl = |from: usize, to: usize| 0x9400_0000 | ((to as i64 - from as i64) as u32 & 0x3ff_ffff);
+    for trial in 0..env("TRIALS", 3_000) {
+        // x0..x3 are free for everybody; adds, subs, adcs, csel, eor, a load and a store
+        let op = |r: &mut Rng| {
+            let (d, n, m, c) = (r.below(4) as u32, r.below(4) as u32, r.below(4) as u32, r.below(14) as u32);
+            r.pick(&[0x8b00_0000 | m << 16 | n << 5 | d, 0xab00_0000 | m << 16 | n << 5 | d, 0xeb00_0000 | m << 16 | n << 5 | d, 0x9a00_0000 | m << 16 | n << 5 | d,
+                0x9a80_0000 | m << 16 | c << 12 | n << 5 | d, 0xca00_0000 | m << 16 | n << 5 | d, 0xf940_0340 | d, 0xf900_0340 | d, nop])
+        };
+        let callers = 1 + r.below(3) as usize;
+        let low = r.below(2) == 0;
+        let mut w = vec![nop; 96];
+        // the function is at 8 (before the caller) or at 72 (behind it)
+        let (f, main) = if low { (8, 24) } else { (72, 8) };
+        w[0] = 0x1400_0000 | main as u32;
+        let len = 1 + r.below(6) as usize;
+        for k in 0..len { w[f + k] = op(&mut r); }
+        // once in a while it does not go back to where it was called from
+        if r.below(8) == 0 { w[f + len - 1] = 0x9100_13de; }
+        w[f + len] = RET_;
+        let mut p = main;
+        for _ in 0..callers { w[p] = op(&mut r); w[p + 1] = bl(p + 1, f); w[p + 2] = op(&mut r); w[p + 3] = op(&mut r); p += 4; }
+        // x23 turns
+        w[p] = 0xf100_06f7;
+        w[p + 1] = 0x5400_0001 | (((main as i64 - p as i64 - 1) as u32 & 0x7ffff) << 5);
+        w[p + 2] = HLT;
+        w[p + 3] = HLT;
+        w[p + 4] = HLT;
+        let mut c = state(&mut r, &l);
+        c.x[23] = 1 + r.below(20);
+        c.x[26] = l.base;
+        let slices = if r.below(2) == 0 { 1000 } else { 1 + r.below(30) as u32 };
+        if let Err(e) = compare(&mut l, &c, &w, slices) { panic!("trial {trial}: {}\n{e}", words(&w)); }
+    }
+}
+const RET_: u32 = 0xd65f_03c0;
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn indexed_offset() {
+    let _g = start(false);
+    let mut r = Rng(0x8531_50ab);
+    let mut l = Lab::new();
+    for width in [0, 1 << 31] {
+        for shift in 0..4 {
+            for imm in [0x1100_0400, 0x517f_fc00, 0x3100_0400, 0x1100_0420, 0x9100_0400] {
+                let c = state(&mut r, &l);
+                let mut code = Vec::new();
+                for d in 0..20 {
+                    code.extend([width | 0x0b02_0000 | shift << 10 | d << 5 | d, width | imm | d << 5 | d]);
+                }
+                code.push(HLT);
+                check(&mut l, &c, &code, 1000, "indexed offset");
+            }
+        }
+    }
+}

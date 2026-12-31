@@ -239,14 +239,19 @@ pub fn recpe(d: bool, a: u64, c: u32) -> u64 {
     let mut e = e;
     if e == 0 { if f >> 51 == 0 { e = -1; f = f << 2 & ((1 << 52) - 1); } else { f = f << 1 & ((1 << 52) - 1); } }
     let s = 0x100 | f >> 44;
-    let r = { let a = s * 2 + 1; let b = (1u64 << 19) / a; (b + 1) / 2 };
+    let r = recpg(s);
     let e = top - e;
     let mut f = (r & 0xff) << 44;
     let mut e = e;
     if e == 0 { f = 1 << 51 | f >> 1; } else if e == -1 { f = 1 << 50 | f >> 2; e = 0; }
     t.zero(x.neg) | (e as u64) << t.f | f >> (52 - t.f)
 }
-fn guess(mut a: u64) -> u64 { a = if a < 256 { a * 2 + 1 } else { (a >> 1 << 1) + 1 << 1 }; let mut b = 512; while a * (b + 1) * (b + 1) < 1 << 28 { b += 1; } (b + 1) / 2 }
+/// `guess` for every start (they are all below 512), worked out once instead of walking up to a thousand steps each time
+const GUESSES: [u16; 512] = { let mut t = [0u16; 512]; let mut a = 0u64; while a < 512 { let x = if a < 256 { a * 2 + 1 } else { (a >> 1 << 1) + 1 << 1 }; let mut b = 512u64; while x * (b + 1) * (b + 1) < 1 << 28 { b += 1; } t[a as usize] = ((b + 1) / 2) as u16; a += 1; } t };
+fn guess(a: u64) -> u64 { if a < 512 { return GUESSES[a as usize] as u64; } let a = if a < 256 { a * 2 + 1 } else { (a >> 1 << 1) + 1 << 1 }; let mut b = 512; while a * (b + 1) * (b + 1) < 1 << 28 { b += 1; } (b + 1) / 2 }
+/// `(2^19 / (2s + 1) + 1) / 2` for every `s` that `recpe` and `urecpe` ask with (256..512), worked out once instead of dividing each time
+const RECG: [u32; 512] = { let mut t = [0u32; 512]; let mut s = 0u64; while s < 512 { t[s as usize] = (((1u64 << 19) / (2 * s + 1) + 1) / 2) as u32; s += 1; } t };
+fn recpg(s: u64) -> u64 { if s < 512 { RECG[s as usize] as u64 } else { ((1u64 << 19) / (2 * s + 1) + 1) / 2 } }
 /// First guess for 1 / sqrt(a)
 pub fn rsqrte(d: bool, a: u64, c: u32) -> u64 {
     let t = fmt(d);
@@ -263,7 +268,17 @@ pub fn rsqrte(d: bool, a: u64, c: u32) -> u64 {
     (e as u64) << t.f | (guess(s) & 0xff) << (t.f - 8)
 }
 /// The same for fractions of 32 bits without a sign
-pub fn urecpe(a: u32) -> u32 { if a >> 31 == 0 { return !0; } let a = (a >> 23) as u64 * 2 + 1; let b = (1u64 << 19) / a; ((b + 1) / 2 << 23) as u32 }
+pub fn urecpe(a: u32) -> u32 { if a >> 31 == 0 { return !0; } (recpg((a >> 23) as u64) << 23) as u32 }
 pub fn ursqrte(a: u32) -> u32 { if a >> 30 == 0 { return !0; } (guess((a >> 23) as u64) << 23) as u32 }
 /// The power of two nearest to 1 / a, for dividing in steps
 pub fn recpx(d: bool, a: u64, c: u32) -> u64 { let t = fmt(d); let x = open(t, a, c); if let Some(v) = nans(t, &[(x, a)], c) { return v; } let e = a >> t.f & t.max(); t.zero(x.neg) | (if e == 0 { t.max() - 1 } else { !e & t.max() }) << t.f }
+#[cfg(test)]
+mod tests {
+    use super::guess;
+    /// The walk `guess` used to take, for every start there is
+    fn slow(mut a: u64) -> u64 { a = if a < 256 { a * 2 + 1 } else { (a >> 1 << 1) + 1 << 1 }; let mut b = 512; while a * (b + 1) * (b + 1) < 1 << 28 { b += 1; } (b + 1) / 2 }
+    #[test]
+    fn guess_table() { for a in 0..512 { assert_eq!(guess(a), slow(a), "guess({a})"); } }
+    #[test]
+    fn recg_table() { for s in 0..512u64 { assert_eq!(super::recpg(s), ((1u64 << 19) / (2 * s + 1) + 1) / 2, "recpg({s})"); } }
+}

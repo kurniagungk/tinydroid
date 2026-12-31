@@ -116,18 +116,15 @@ pub fn hush<R>(f: impl FnOnce(&dyn Fn(usize) -> bool) -> R) -> R { HUSH.store(tr
 /// The lock comes free between two turns of Java, which are a tenth of a ms long as a rule, and only for a moment. Whoever sleeps until then is not there in time:
 /// the first hand waited for him to wake up behind each turn, 20 us, a fifth of what the main thread had for a picture. So he stays awake for a while.
 fn queue() -> MutexGuard<'static, ()> {
-    let n = AWAKE.load(Relaxed);
-    let t = if n != 0 { Some(std::time::Instant::now()) } else { None };
-    while let Some(t) = t {
-        for _ in 0..20 {
+    if AWAKE.load(Relaxed) != 0 {
+        for _ in 0..40 {
             for _ in 0..8 { std::hint::spin_loop(); }
             match BIG.try_lock() { Ok(g) => return g, Err(TryLockError::Poisoned(e)) => return e.into_inner(), _ => {} }
         }
-        if t.elapsed().as_nanos() as u64 > n { break; }
     }
     BIG.lock().unwrap_or_else(|e| e.into_inner())
 }
-/// How long, in ns. Not at all where there are fewer processors than hands: he would keep the one that has the lock from going on.
+/// Whether to spin briefly. Not at all where there are fewer processors than hands: he would keep the one that has the lock from going on.
 static AWAKE: AtomicU64 = AtomicU64::new(0);
 #[allow(static_mut_refs)]
 fn take() {

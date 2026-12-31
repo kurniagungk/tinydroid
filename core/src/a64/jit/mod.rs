@@ -73,6 +73,8 @@ pub struct Jit {
     slots: usize,
     /// In the order in which they were made. The first `split` ones are from the last time around and lie behind `free`, the others in front of `top`.
     regions: Vec<Region>,
+    /// Guest ranges that were ever translated, merged and in order: outside them `forget` has nothing to do
+    spans: Vec<(u64, u64)>,
     split: usize,
     /// When old ones had to go the last time, and how many times twice as often is often because they have to go too often
     turned: Option<std::time::Instant>, press: u32,
@@ -280,7 +282,7 @@ pub fn has_aes() -> bool { std::arch::is_x86_feature_detected!("aes") && std::ar
 pub fn provide(s: Space, less: bool) {
     use std::arch::is_x86_feature_detected as f;
     let v3 = !less && f!("avx2") && f!("bmi1") && f!("bmi2") && f!("lzcnt");
-    let mut j = Box::new(Jit { s, all_of: s.len, top: 0, free: s.len, high: 0, st: Stubs::default(), tabs: [Tab::new(), Tab::new()], near: (0..HANDS).map(|_| [vec![], vec![]]).collect(), old: vec![], slots: COUNTS, regions: vec![], split: 0, turned: None, press: 0, notes: vec![], has: (v3, v3, v3 && f!("fma")), traps: s.traps, touched: 0, often: OFTEN, step: STEP, all: false, greedy: false, stats: Stats::default(), slow: Default::default(), odd: HashMap::new(), calm: None, more: false });
+    let mut j = Box::new(Jit { spans: Vec::new(), s, all_of: s.len, top: 0, free: s.len, high: 0, st: Stubs::default(), tabs: [Tab::new(), Tab::new()], near: (0..HANDS).map(|_| [vec![], vec![]]).collect(), old: vec![], slots: COUNTS, regions: vec![], split: 0, turned: None, press: 0, notes: vec![], has: (v3, v3, v3 && f!("fma")), traps: s.traps, touched: 0, often: OFTEN, step: STEP, all: false, greedy: false, stats: Stats::default(), slow: Default::default(), odd: HashMap::new(), calm: None, more: false });
     j.stubs();
     if j.all_of > USUAL { j.room(unsafe { GAME }); }
     unsafe { J = Some(j); ON = 2; }
@@ -586,6 +588,7 @@ impl Jit {
         self.stats.ins += u.ins as u64;
         self.stats.bytes += u.code.len() as u64;
         self.regions.push(Region { lo: u.lo, wide: (u.hi - u.lo) as u32, at: at as u32, len: u.code.len() as u32, note, notes, careful, lone: u.lone, dead: false });
+        self.span(u.lo, u.hi);
         self.stats.ns += t.elapsed().as_nanos() as u64;
         self.touch();
         Some(host)
@@ -598,8 +601,19 @@ impl Jit {
         let r = &l[k - 1];
         if at < r.at as usize + r.len as usize { Some(from + k - 1) } else { None }
     }
+    /// [lo, hi) joins the spans, merged with the neighbours it touches
+    fn span(&mut self, lo: u64, hi: u64) {
+        let mut i = self.spans.partition_point(|s| s.1 < lo);
+        let (mut lo, mut hi) = (lo, hi);
+        let mut j = i;
+        while j < self.spans.len() && self.spans[j].0 <= hi { lo = lo.min(self.spans[j].0); hi = hi.max(self.spans[j].1); j += 1; }
+        self.spans.splice(i..j, [(lo, hi)]);
+    }
     /// The code of the guest in [a, e) changes or goes away.
     pub fn forget(&mut self, a: u64, e: u64) {
+        // what changes most often is not code: outside every span that was ever translated, nothing can be dead
+        let i = self.spans.partition_point(|s| s.0 < e);
+        if i == 0 || self.spans[i - 1].1 <= a { return; }
         let mut any = false;
         for k in 0..self.regions.len() {
             let r = &mut self.regions[k];

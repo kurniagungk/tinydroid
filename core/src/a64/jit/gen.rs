@@ -106,6 +106,19 @@ fn note(l: &mut Vec<((u64, u32), Vec<usize>)>, d: (u64, u32), p: usize) { match 
 /// What the translator may ask about the program: how often a block was reached, and the words of the code.
 pub trait Look { fn count(&self, pc: u64) -> u32; fn word(&mut self, pc: u64) -> Option<u32>; /* is this one better left to the interpreter? */ fn odd(&self, _pc: u64) -> bool { false } }
 const MOST: usize = 384;
+/// `ret`, and the longest function without branches that is translated together with its caller
+const RET: u32 = 0xd65f_03c0;
+const LEAF: u64 = 32;
+/// Is there such a function at `t`?
+fn leaf(t: u64, look: &mut dyn Look) -> bool {
+    for k in 0..LEAF {
+        let pc = t + k * 4;
+        let Some(i) = look.word(pc) else { return false };
+        if i == RET { return true; }
+        if look.odd(pc) || info(i, pc).k != K::Op { return false; }
+    }
+    false
+}
 /// Does it handle numbers with a point? Then it may raise the alarm.
 fn point(i: u32) -> bool {
     match i >> 24 {
@@ -134,6 +147,8 @@ impl Gen {
         let mut start: std::collections::BTreeSet<u64> = [entry].into();
         let mut again = std::collections::BTreeSet::new();
         let mut work = vec![entry];
+        // where the calls go on that lead to a function that is part of the unit
+        let mut backs: Vec<(u64, u64)> = vec![];
         // a way is part of it if it has been taken before
         while let Some(p) = work.pop() {
             let mut pc = p;
@@ -154,7 +169,14 @@ impl Gen {
                         start.insert(next);
                         if look.count(next) > 0 || all { pc = next } else { break }
                     }
-                    K::Call(_) => { if look.count(next) > 0 || all { start.insert(next); again.insert(next); work.push(next); } break; }
+                    K::Call(to) => {
+                        if look.count(next) > 0 || all {
+                            start.insert(next); again.insert(next); work.push(next);
+                            // (the callee runs for sure, whether it has been counted or has a unit of its own)
+                            if let Some(t) = to { if near(t) && leaf(t, look) { start.insert(t); work.push(t); backs.push((t, next)); } }
+                        }
+                        break;
+                    }
                     K::Ind => break,
                 }
             }
@@ -177,12 +199,35 @@ impl Gen {
         for k in 0..self.bl.len() {
             let b = &self.bl[k];
             let end = b.pc + b.n as u64 * 4;
-            let to = match self.ins[b.at + b.n - 1].f.k { K::Op => [None, at.get(&end).copied()], K::Jump(t) => [at.get(&t).copied(), None], K::Cond(t) => [at.get(&t).copied(), at.get(&end).copied()], _ => [None, None] };
+            let to = match self.ins[b.at + b.n - 1].f.k { K::Op => [None, at.get(&end).copied()], K::Jump(t) => [at.get(&t).copied(), None], K::Cond(t) => [at.get(&t).copied(), at.get(&end).copied()],
+                K::Call(Some(t)) if backs.iter().any(|x| x.0 == t) => [at.get(&t).copied(), None],
+                // the end of such a function: where it goes back to, for two of those who call it
+                K::Ind if self.ins[b.at + b.n - 1].i == RET => {
+                    // the function starts behind the last instruction before this one that leads away
+                    let mut j = k;
+                    while j > 0 && !backs.iter().any(|x| x.0 == self.bl[j].pc) && self.bl[j - 1].pc + self.bl[j - 1].n as u64 * 4 == self.bl[j].pc && self.ins[self.bl[j - 1].at + self.bl[j - 1].n - 1].f.k == K::Op { j -= 1; }
+                    let mut r = backs.iter().filter(|x| x.0 == self.bl[j].pc).filter_map(|x| at.get(&x.1).copied());
+                    [r.next(), r.next()]
+                }
+                _ => [None, None] };
             self.bl[k].to = to;
             for t in to.into_iter().flatten() {
                 preds[t] += 1;
                 // backwards: a loop, whose turns are counted at its start
                 if t <= k { let len: u32 = self.bl[t..=k].iter().map(|b| b.n as u32).sum(); self.bl[t].head = self.bl[t].head.max(len.min(120)); self.bl[t].canon = true; }
+            }
+        }
+        // Such a function runs as often as all who call it here. Its own count says nothing: it begins anew when it gets a unit of its own.
+        let mut calls = vec![0u32; self.bl.len()];
+        for b in &self.bl { if let (K::Call(_), Some(t)) = (self.ins[b.at + b.n - 1].f.k, b.to[0]) { calls[t] += b.w; } }
+        for k in 0..self.bl.len() {
+            if calls[k] == 0 { continue; }
+            let mut j = k;
+            loop {
+                let b = &mut self.bl[j];
+                b.w = b.w.max(calls[k]).min(255);
+                if self.ins[b.at + b.n - 1].f.k != K::Op { break; }
+                match b.to[1] { Some(t) => j = t, None => break }
             }
         }
         for (k, b) in self.bl.iter_mut().enumerate() {
@@ -234,9 +279,11 @@ impl Gen {
         // general registers and then vectors: how often each is used, and how often it would be loaded and stored on the ways in and out
         let (mut uses, mut ways) = ([0u32; 64], [0u32; 64]);
         let mut add = |t: &mut [u32; 64], g: u64, v: u32, w: u32| { let mut m = g & 0xffff_ffff | (v as u64) << 32; while m != 0 { t[m.trailing_zeros() as usize] += w; m &= m - 1; } };
-        for b in &self.bl {
+        // where a function inside of the unit goes back to: mostly reached from there, and not from outside
+        let backs: Vec<usize> = self.bl.iter().filter(|b| self.ins[b.at + b.n - 1].f.k == K::Ind).flat_map(|b| b.to.into_iter().flatten()).collect();
+        for (k, b) in self.bl.iter().enumerate() {
             // the start of a loop is reached from outside only now and then
-            if b.entry { add(&mut ways, b.live.0, b.live.1, if b.head != 0 { b.w / 8 + 1 } else { b.w }); }
+            if b.entry { add(&mut ways, b.live.0, b.live.1, if b.head != 0 || backs.contains(&k) { b.w / 8 + 1 } else { b.w }); }
             let mut d = b.dirty;
             for x in &self.ins[b.at..b.at + b.n] {
                 if x.f.slow || x.f.k == K::Stop { add(&mut ways, !0, !0, b.w); add(&mut ways, d.0, d.1, b.w); } else { add(&mut uses, x.f.r as u64, x.f.vr, b.w); add(&mut uses, x.f.w as u64, x.f.vw, b.w); }
@@ -244,7 +291,10 @@ impl Gen {
                 d.1 |= x.f.vw;
             }
             // one of two ways that has not been taken yet will hardly be taken often
-            let out = match self.ins[b.at + b.n - 1].f.k { K::Op => b.to[1].is_none(), K::Jump(_) => b.to[0].is_none(), K::Cond(_) => { if b.to.iter().any(|t| t.is_none()) { add(&mut ways, d.0, d.1, b.w / 8); } false } _ => true };
+            let out = match self.ins[b.at + b.n - 1].f.k { K::Op => b.to[1].is_none(), K::Jump(_) => b.to[0].is_none(), K::Cond(_) => { if b.to.iter().any(|t| t.is_none()) { add(&mut ways, d.0, d.1, b.w / 8); } false }
+                // a call or return that stays inside is left only if the guess is wrong
+                K::Call(_) | K::Ind if b.to[0].is_some() => false,
+                _ => true };
             if out { add(&mut ways, d.0, d.1, b.w); }
         }
         // what is used seldom costs less where it is
@@ -501,11 +551,27 @@ impl Gen {
                 self.a.movi(h, next);
                 self.put(30, h);
                 self.dirty.0 |= self.gmask() & 1 << 30;
+                if self.bl[k].to[0].is_some() { return self.go(k, 0, t.unwrap()); }
                 match t { Some(t) => { let x = Out { from: vec![], pc: t, how: MISS, dirty: self.dirty, fl: self.st.fl, saved: self.st.saved, need: self.need, hot: self.bl[k].w >= 16, bare: false }; self.leave(&x) } None => self.away() }
             }
             K::Ind => {
                 let r = if i >> 10 & 63 != 0 && i >> 21 & 15 == 2 { 30 } else { rn(i) };
+                let back = self.bl[k].to;
+                // comparing destroys the flags
+                if back[0].is_some() { self.keep = self.need; self.clob(); }
                 let h = self.src(r, RAX);
+                for (w, t) in back.into_iter().enumerate() {
+                    let Some(t) = t else { continue };
+                    let pc = self.bl[t].pc;
+                    // CMP r64, imm32 sign-extends the address.
+                    if pc as i32 as i64 as u64 == pc {
+                        self.a.alu_i(CMP, true, h, pc as i32);
+                    } else {
+                        self.a.movi(RCX, pc);
+                        self.a.alu(CMP, true, h, Rm::R(RCX));
+                    }
+                    self.branch(k, w, pc, Cc::One(E));
+                }
                 self.a.mov(true, RAX, h);
                 self.away();
             }
@@ -897,6 +963,19 @@ impl Gen {
                     return put(self, d, hd);
                 }
                 V::S(m, 0, s @ 0..=3) if !sub && n != 31 && m != 31 => {
+                    // Only fuse spills: three-input LEA can be slower than two register adds.
+                    if !setf && d != 31 && self.map[d] == NOH && self.at + 1 < self.end {
+                        let next = &self.ins[self.at + 1];
+                        let i = next.i;
+                        if !next.f.slow && (i ^ self.i) >> 31 == 0 && i & 0x3f80_0000 == 0x1100_0000 && rd(i) == d && rn(i) == d {
+                            let offset = ((i >> 10 & 0xfff) << (12 * (i >> 22 & 1))) as i32;
+                            let hn = self.src(n, RAX);
+                            let hm = self.src(m, RDX);
+                            self.a.lea(w, hd, idx(hn, hm, s, if i & (1 << 30) == 0 { offset } else { -offset }));
+                            self.skip = 1;
+                            return put(self, d, hd);
+                        }
+                    }
                     if s == 0 && w && self.map[d.min(31)] == NOH && !live && (d == n || d == m) && d != 31 { self.clob(); let h = self.src(if d == n { m } else { n }, RAX); self.a.alu_m(ADD, true, slot(d), h); return; }
                     let hn = self.src(n, RAX);
                     if s == 0 && hd == hn && hd != RAX && !live { self.clob(); let r = self.rm(m); self.a.alu(ADD, w, hd, r); }
