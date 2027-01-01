@@ -721,10 +721,9 @@ pub fn call(c: &mut Context, k: usize, a: &A) -> u64 {
     let Some(e) = d.f.get(k) else { return 0 };
     d.k = k;
     let w = api::watch();
-    if w & 7 != 0 { return told(c, k, a, w); }
     #[cfg(feature = "trace")]
     let t0 = if crate::hands::perf_mask() & crate::hands::PERF_GL != 0 { crate::hands::perf_now() } else { 0 };
-    let r = if let Some(f) = e.own { f(c, a) } else if e.at == 0 { c.fail(INVALID_OPERATION) } else if e.free { crate::hands::aside(|| unsafe { raw(e, a) }) } else { unsafe { raw(e, a) } };
+    let r = if w & 7 != 0 { told(c, k, a, w) } else if let Some(f) = e.own { f(c, a) } else if e.at == 0 { c.fail(INVALID_OPERATION) } else if e.free { crate::hands::aside(|| unsafe { raw(e, a) }) } else { unsafe { raw(e, a) } };
     #[cfg(feature = "trace")]
     if t0 != 0 { let dt = crate::hands::perf_now().saturating_sub(t0); let mut p = gl_perf().lock().unwrap_or_else(|e| e.into_inner()); let e = p.calls.entry(k).or_default(); e.0 += 1; e.1 += dt; }
     r

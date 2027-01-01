@@ -182,6 +182,10 @@ These print numbers. Run them alone, and compare them with an older program on t
 
 The first lines of each script say which scenes there are and what the numbers mean.
 
+In a trace build, set `TINYDROID_PERF=frame` to log game frame times (p50, p95, p99) and 1% and 0.1% lows. Each report uses up to 10,000 intervals of at most 150 ms. The steady subset excludes intervals above 100 ms.
+
+Use `TINYDROID_PERF=gl` for the slowest GL calls by total host time, including the cost of any enabled GL tracing. The other counters are `lock`, `astc`, `slow` and `jit`. Separate names with commas or use `all`. Leave the variable unset for FPS comparisons.
+
 For OpenGL without a graphics card, `TINYDROID_GL=gpu,direct,window,nodraw` leaves out the drawing and shows what everything else takes. `tools/gl/harness` runs our own renderer on scenes and recordings, and compares two versions of it.
 
 Memory is what this project is about. A change that takes more of it needs a reason, and `python3 tests/perf/memory.py` before and after belongs into the pull request if it touches the runtime.

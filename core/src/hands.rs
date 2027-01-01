@@ -65,10 +65,11 @@ pub const PERF_GL: u8 = 2;
 pub const PERF_ASTC: u8 = 4;
 pub const PERF_SLOW: u8 = 8;
 pub const PERF_JIT: u8 = 16;
+pub const PERF_FRAME: u8 = 32;
 #[cfg(feature = "trace")]
 pub fn perf_mask() -> u8 {
     static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *M.get_or_init(|| std::env::var("TINYDROID_PERF").map_or(0, |v| v.split(',').fold(0u8, |a, k| a | match k.trim() { "lock" => PERF_LOCK, "gl" => PERF_GL, "astc" => PERF_ASTC, "slow" => PERF_SLOW, "jit" => PERF_JIT, "all" => 31, _ => 0 })))
+    *M.get_or_init(|| std::env::var("TINYDROID_PERF").map_or(0, |v| v.split(',').fold(0u8, |a, k| a | match k.trim() { "lock" => PERF_LOCK, "gl" => PERF_GL, "astc" => PERF_ASTC, "slow" => PERF_SLOW, "jit" => PERF_JIT, "frame" => PERF_FRAME, "all" => PERF_FRAME | PERF_JIT | PERF_SLOW | PERF_ASTC | PERF_GL | PERF_LOCK, _ => 0 })))
 }
 #[cfg(not(feature = "trace"))]
 #[inline(always)]
@@ -301,6 +302,8 @@ pub fn under<R>(f: impl FnOnce() -> R) -> R {
     let r = loop {
         let g = match BIG.try_lock() { Ok(g) => Some(g), Err(TryLockError::Poisoned(e)) => Some(e.into_inner()), Err(TryLockError::WouldBlock) => None };
         if let Some(g) = g {
+            #[cfg(feature = "trace")]
+            if perf_mask() & PERF_LOCK != 0 { LOCK_STATS[jit::me()].held_at.store(perf_now(), Relaxed); }
             unsafe { HOLD[jit::me()] = Some(g); }
             WHO.store(me, SeqCst);
             WANT.fetch_sub(1, SeqCst);
