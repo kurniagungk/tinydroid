@@ -41,6 +41,7 @@ pub struct Ledger {
     /// Pictures that came one after the other: when the last one was there, how many, how long that took altogether, and how long the slowest one of them
     row: Row,
     /// Per-frame durations (us) collected during game mode for percentile and low-FPS reporting.
+    #[cfg(feature = "trace")]
     gaps: Vec<u32>,
     /// Until when slow pictures are looked at, and from when on that may be again; how often it was told
     until: u64, again: u64, slow: u32,
@@ -307,7 +308,8 @@ pub fn tick(vm: &mut Vm, now: u64) {
     let _ = write!(s, " Java {:.1}, idle {:.1}; threads: {}", ((all as f64 / 1e6 - known) / n).max(0.), l.idle as f64 / 1e6 / n, w.join(", "));
     let r = l.row;
     if r.n > 0 { let _ = write!(s, "; late {} of {}, {} ms at most", r.late, r.n, r.worst / 1_000_000); }
-    if game { frame_times(&mut s, &mut l.gaps); }
+    #[cfg(feature = "trace")]
+    if game && !l.gaps.is_empty() { frame_times(&mut s, &mut l.gaps); }
     let e = std::mem::take(&mut vm.ext.fw.pulse.even);
     if e.all > 0 { let _ = write!(s, "; uneven {} and not seen {} of {}", e.uneven, e.lost, e.all); }
     let (all, late) = crate::gl::host::lagged();
@@ -346,11 +348,14 @@ pub fn there(vm: &mut Vm, now: u64) {
         if let Some(o) = one { if SINGLE.with(|s| *s.get_or_init(|| std::env::var_os("TINYDROID_JANK").is_some())) { let s = o.tell(vm); vm.log(5, "one", &s); } }
     }
     let l = &mut vm.ext.fw.ledger;
+    #[cfg(feature = "trace")]
     let prev_last = l.row.last;
     let slow = l.there(now, every);
-    if vm.ext.fw.game && l.on && l.gaps.len() < 10_000 { let d = now.saturating_sub(prev_last); if d > 0 && d <= STILL { l.gaps.push((d / 1000) as u32); } }
+    #[cfg(feature = "trace")]
+    if vm.ext.fw.game && l.on && crate::hands::perf_mask() & crate::hands::PERF_FRAME != 0 && l.gaps.len() < 10_000 { let d = now.saturating_sub(prev_last); if d > 0 && d <= STILL { l.gaps.push((d / 1000) as u32); } }
     if slow && !vm.ext.fw.game { vm.ext.fw.ledger.until = now + SPELL; }
 }
+#[cfg(any(feature = "trace", test))]
 fn frame_times(s: &mut String, g: &mut [u32]) {
     if g.len() >= 10 {
         g.sort_unstable();
