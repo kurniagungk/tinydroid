@@ -262,9 +262,9 @@ fn tell(vm: &mut Vm) {
     let now = vm.host.now();
     if e.told == 0 { e.told = now; }
     let (ns, t) = (crate::gl::show::NS.swap(0, Relaxed), crate::gl::show::TILES.swap(0, Relaxed));
-    if let Some(c) = context(vm).filter(|c| c.gpu.is_some()) {
-        let (calls, draws) = (std::mem::take(&mut c.calls), std::mem::take(&mut c.draws));
-        let s = format!("frame of {:.1} ms on the graphics card: {} draw calls of {}, {:.2} ms until it was fetched", (now - e.told) as f64 / 60e6, draws / 60, calls / 60, host::waited() as f64 / 60e6) + &c.timings.report();
+    if context(vm).is_some_and(|c| c.gpu.is_some()) {
+        let (calls, draws) = context(vm).map_or((0, 0), |c| (std::mem::take(&mut c.calls), std::mem::take(&mut c.draws)));
+        let s = format!("frame of {:.1} ms on the graphics card: {} draw calls of {}, {:.2} ms until it was fetched", (now - e.told) as f64 / 60e6, draws / 60, calls / 60, host::waited() as f64 / 60e6);
         e.told = now;
         return vm.log(4, "gl", &s);
     }
