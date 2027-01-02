@@ -600,6 +600,7 @@ public abstract class Atm extends IActivityTaskManager.Stub {
     public synchronized void activityPaused(IBinder t) {
         Act a = of(t);
         if (a == null) return;
+        Sys.host("recorder pause " + a.info.packageName);
         a.state = PAUSED;
         if (pausing == a) pausing = null;
         next();

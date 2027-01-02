@@ -267,6 +267,29 @@ pub fn resolve(vm: &mut Vm, h: &str) -> Result<Vec<Vec<u8>>, i32> {
         Some(i) => { let d = now - l[i].1; if d < most { return Err(EAGAIN); } l.swap_remove(i); r }
     }
 }
+/// The number in a media address path (/external/audio/media/35/name), if this is one.
+fn media_id_in(x: &str) -> Option<u64> {
+    for k in ["audio/media/", "video/media/", "images/media/"] {
+        if let Some(r) = x.strip_prefix(k) {
+            let n = r.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if n > 0 && (n == r.len() || r.as_bytes()[n] == b'/') { return r[..n].parse().ok(); }
+        }
+    }
+    None
+}
+fn media_id(p: &str) -> Option<u64> {
+    for pre in ["/external/", "/external_primary/", "/internal/", "/internal_primary/"] {
+        if let Some(x) = p.strip_prefix(pre) { return media_id_in(x); }
+    }
+    p.strip_prefix('/').and_then(media_id_in)
+}
+/// After Media.byId: open the file it named, or the path as it was if it named none.
+fn open_media(vm: &mut Vm, st: &[u32], r: Result<u64, Ref>) -> NRes {
+    let p = match r { Ok(s) if s != 0 => vm.str_get(s as Ref), _ => vm.str_get(st[0] as Ref) };
+    vm.ext.files.patient = Some(vm.t().id);
+    let fd = sys!(vm, "open", crate::a64::proc::open_path(vm, &p, st[1] as i32, st[2]));
+    Ok(new_fd(vm, fd) as u64)
+}
 pub fn register(n: &mut Nats) {
     n.class("Landroid/system/OsConstants;");
     n.n("initConstants", |vm, _| {
@@ -277,6 +300,16 @@ pub fn register(n: &mut Nats) {
     n.class("Llibcore/io/Linux;");
     n.n("open", |vm, a| {
         let p = path(vm, a.r(1))?;
+        // opening the path of a media address opens the file behind its number
+        if a.i(2) & 3 == 0 {
+            if let Some(id) = media_id(&p) {
+                let c = vm.boot("Ltinydroid/Media;");
+                vm.ensure_init(vm.t(), c)?;
+                let m = vm.method(c, "byId", "(J)Ljava/lang/String;");
+                let (lo, hi) = ((id & 0xffff_ffff) as u32, (id >> 32) as u32);
+                return Err(Trap::call(m, &[lo, hi]).then(open_media, &[a.r(1), a.i(2) as u32, a.u(3)], 1));
+            }
+        }
         vm.ext.files.patient = Some(vm.t().id);
         let r = crate::a64::proc::open_path(vm, &p, a.i(2), a.u(3)); let fd = sys!(vm, "open", r);
         Ok(new_fd(vm, fd) as u64)

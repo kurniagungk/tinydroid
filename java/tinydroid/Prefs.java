@@ -138,6 +138,14 @@ public final class Prefs {
     public static boolean net() { return !get("net", "").equals("0"); }
     public static void net(boolean on) { put("net", on ? null : "0"); }
 
+    /** May apps ask for the computer's camera? Off by default; applies from the next app start. */
+    public static boolean camera() { return get("camera", "0").equals("1"); }
+    public static void camera(boolean on) { put("camera", on ? "1" : null); if (!on) Sys.host("camera stop"); }
+
+    /** May apps ask for the computer's microphone? Off by default; applies from the next app start. */
+    public static boolean mic() { return get("mic", "0").equals("1"); }
+    public static void mic(boolean on) { put("mic", on ? "1" : null); if (!on) Sys.host("mic stop"); }
+
     public static boolean straight() { return !get("straight", "1").equals("0"); }
     public static void straight(boolean on) { put("straight", on ? null : "0"); }
 

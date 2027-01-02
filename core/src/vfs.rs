@@ -53,7 +53,11 @@ impl Stat {
 /// Somebody else has a file in his hands for a moment. Only who has said `patience` before gets this one: the thread comes back, and
 /// the others go on meanwhile.
 pub const SOON: i32 = 1 << 20;
+// A recorder keeps the open destination even when Java closes its descriptor.
+pub type MovieTarget = Box<dyn FnOnce(&mut dyn std::io::Read) -> bool>;
+
 pub trait Fs {
+    fn movie_target(&self, _h: u32) -> Option<MovieTarget> { None }
     /// Names that lead somewhere else, as far as there are any: name, place, name, place
     fn names(&self) -> Vec<String> { vec![] }
     /// Whoever asks next can come back if a file is not free yet (see `SOON`); others wait.
@@ -235,6 +239,10 @@ impl Named {
     }
 }
 impl Fs for Named {
+    fn movie_target(&self, h: u32) -> Option<MovieTarget> {
+        if self.parts.iter().any(|p| p.0 == h) { return None; }
+        self.fs.movie_target(h)
+    }
     // who could have come back later was told so, or it is over
     fn open(&mut self, p: &str, flags: i32, mode: u32) -> Result<u32, i32> { let r = self.open_(p, flags, mode); self.fs.hasty(); r }
     fn stat(&mut self, p: &str, follow: bool) -> Result<Stat, i32> {

@@ -123,6 +123,8 @@ The port is open to this computer only, and it does not ask for a key. The shell
 | `--app FILE` | install an APK for this run; can be given more than once. An archive (`.xapk` and so on) is installed for good |
 | `--net`, `--offline` | allow the network (with `--serve` or a script, off unless given), block it (in a window, on unless given) |
 | `--no-stats` | send no [statistics](privacy.md) in this run and don't ask for a new version; `--no-telemetry` is the same |
+| `--camera` | allow apps to ask for a webcam of this computer (off by default; Camera1 and Camera2 preview and capture) |
+| `--mic` | allow apps to request microphone access on macOS (off by default) |
 | `--share FOLDER` | a folder of the computer that apps see as `/sdcard/Computer` |
 | `--adb [PORT]`, `--no-adb` | let `adb` connect, on port 5555 or another one; do not |
 | `--console` | a shell of the device in this terminal |
@@ -277,7 +279,7 @@ To measure yourself, build Tinydroid and run `python3 tests/perf/memory.py`, or 
 - Keyboards and wallpapers that apps bring along are not used.
 - Programs in a terminal app: Ctrl-Z does nothing, and what is left running in the background ends with the app.
 - Native code only for arm64-v8a.
-- No camera, microphone, location, sensors, Bluetooth, NFC, USB or telephone, and no app can record the screen.
+- Camera and microphone access are off by default. No location, sensors, Bluetooth, NFC, USB or telephone, and no app can record the screen.
 - Video: H.264 and H.265 with 8 bits. VP9, AV1 and others only if the app brings a decoder. Of a WebM or MKV file with such a video, the built-in player plays only the sound.
 - Sound: AAC, MP3, Ogg Vorbis, Opus, FLAC and WAV. HE-AAC plays without its high frequencies. xHE-AAC needs Windows 11 22H2 or later, or macOS 10.15 or later; elsewhere it is silent, and a video with it plays.
 - Without a graphics card OpenGL ES 1.1 to 3.0 is drawn by the processor. That is fine for 2D games and too slow for heavy 3D games.

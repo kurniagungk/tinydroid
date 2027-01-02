@@ -190,6 +190,10 @@ that begin with java, host, lang, apps or tools are complete.
       Copyright (C) 2005-2020 The Android Open Source Project
     Licence: [Apache-2.0]
 
+  Android Open Source Project, Android 11 camera metadata tag names and types (fw/camera_tags.rs)
+      Copyright (C) 2012 The Android Open Source Project
+    Licence: [Apache-2.0]
+
   Android Open Source Project, single messages: Am, Bundles, Codec, Extract, Jobs, Loud, Meta, Misc,
     Muxer, Notes, Ops, People, Player, Probe, Queries, Safe, Shortcuts, Small and Vpn in java/tinydroid;
     loader.rs, natives/mh.rs, natives/dump.rs, fw/audio.rs, fw/device.rs, fw/graphics.rs, fw/view.rs

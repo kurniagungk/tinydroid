@@ -19,13 +19,15 @@ public final class Ask extends Activity {
         final String name; final String[] perms;
         Group(String name, String... perms) { this.name = name; this.perms = perms; for (int i = 0; i < perms.length; i++) perms[i] = "android.permission." + perms[i]; }
         boolean of(String p) { return Arrays.asList(perms).contains(p); }
-        String label() { switch (name) { case "CONTACTS": return tr("Contacts"); case "CALENDAR": return tr("Calendar"); case "SMS": return tr("SMS"); default: return tr("Call logs"); } }
+        String label() { switch (name) { case "CONTACTS": return tr("Contacts"); case "CALENDAR": return tr("Calendar"); case "SMS": return tr("SMS"); case "CAMERA": return tr("Camera"); case "MICROPHONE": return tr("Microphone"); default: return tr("Call logs"); } }
         /** What a phone asks, word for word */
         String asks(String app) {
             switch (name) {
                 case "CONTACTS": return tr("Allow {0} to access your contacts?", app);
                 case "CALENDAR": return tr("Allow {0} to access your calendar?", app);
                 case "SMS": return tr("Allow {0} to send and view SMS messages?", app);
+                case "CAMERA": return tr("Allow {0} to take pictures and record video?", app);
+                case "MICROPHONE": return tr("Allow {0} to record audio?", app);
                 default: return tr("Allow {0} to access your phone call logs?", app);
             }
         }
@@ -46,6 +48,19 @@ public final class Ask extends Activity {
         new Group("SMS", "READ_SMS", "SEND_SMS", "RECEIVE_SMS", "RECEIVE_MMS", "RECEIVE_WAP_PUSH"),
         new Group("CALL_LOG", "READ_CALL_LOG", "WRITE_CALL_LOG", "PROCESS_OUTGOING_CALLS"),
     };
+    static final Group CAMERA = new Group("CAMERA", "CAMERA");
+    static final Group MICROPHONE = new Group("MICROPHONE", "RECORD_AUDIO");
+    private static Group[] activeGroups() {
+        boolean cam = "true".equals(android.os.SystemProperties.get("tinydroid.camera"));
+        boolean mic = "true".equals(android.os.SystemProperties.get("tinydroid.mic"));
+        if (!cam && !mic) return GROUPS;
+        int extra = (cam ? 1 : 0) + (mic ? 1 : 0);
+        Group[] all = Arrays.copyOf(GROUPS, GROUPS.length + extra);
+        int i = GROUPS.length;
+        if (cam) all[i++] = CAMERA;
+        if (mic) all[i] = MICROPHONE;
+        return all;
+    }
     /** Comes with a role only */
     static final Group PHONE = new Group("PHONE", "READ_PHONE_STATE", "READ_PHONE_NUMBERS", "CALL_PHONE", "ANSWER_PHONE_CALLS");
     static final String PERMS = "android.content.pm.action.REQUEST_PERMISSIONS", NAMES = "android.content.pm.extra.REQUEST_PERMISSIONS_NAMES", RESULTS = "android.content.pm.extra.REQUEST_PERMISSIONS_RESULTS";
@@ -70,10 +85,10 @@ public final class Ask extends Activity {
     /** What somebody has to be asked about; a group that the app has already grows without a question. */
     static ArrayList<Group> open(String[] names) {
         ArrayList<Group> l = new ArrayList<>();
-        if (names != null) for (Group g : GROUPS) for (String n : names) if (g.of(n) && Pm.get().app.requestedPermissions.contains(n) && !Pm.granted.contains(n)) { if (g.allowed()) g.allow(); else if (g.refused() < 2) l.add(g); break; }
+        if (names != null) for (Group g : activeGroups()) for (String n : names) if (g.of(n) && Pm.get().app.requestedPermissions.contains(n) && !Pm.granted.contains(n)) { if (g.allowed()) g.allow(); else if (g.refused() < 2) l.add(g); break; }
         return l;
     }
-    static boolean explain(String perm) { for (Group g : GROUPS) if (g.of(perm)) return !Pm.granted.contains(perm) && g.refused() == 1; return false; }
+    static boolean explain(String perm) { for (Group g : activeGroups()) if (g.of(perm)) return !Pm.granted.contains(perm) && g.refused() == 1; return false; }
     static Intent answer(String[] n) { int[] r = new int[n.length]; for (int i = 0; i < n.length; i++) r[i] = Pm.get().perm(n[i], Pm.get().app.packageName); return new Intent(PERMS).putExtra(NAMES, n).putExtra(RESULTS, r); }
     /** The role that an intent wants, or null */
     private static String role(Intent i) {
@@ -243,10 +258,10 @@ public final class Ask extends Activity {
     /** What the app may, to change it: the page of the app in the settings */
     private void own() {
         ArrayList<Group> l = new ArrayList<>();
-        for (Group g : GROUPS) if (g.wanted()) l.add(g);
+        for (Group g : activeGroups()) if (g.wanted()) l.add(g);
         String[] n = new String[l.size() + 1]; boolean[] on = new boolean[n.length];
         n[l.size()] = tr("Always run in the background"); on[l.size()] = Prefs.stays(Pm.get().app.packageName);
         for (int i = 0; i < l.size(); i++) { n[i] = l.get(i).label(); on[i] = l.get(i).allowed(); }
-        Browse.show(box().setTitle(label()).setMultiChoiceItems(n, on, (x, i, c) -> { if (i == l.size()) Prefs.stays(c); else if (c) l.get(i).allow(); else l.get(i).take(); }).setPositiveButton(tr("Done"), (x, w) -> finish()).setOnCancelListener(x -> finish()));
+        Browse.show(box().setTitle(label()).setMultiChoiceItems(n, on, (x, i, c) -> { if (i == l.size()) Prefs.stays(c); else if (c) l.get(i).allow(); else { l.get(i).take(); if (l.get(i) == CAMERA) Sys.host("camera stop"); else if (l.get(i) == MICROPHONE) Sys.host("mic stop"); } }).setPositiveButton(tr("Done"), (x, w) -> finish()).setOnCancelListener(x -> finish()));
     }
 }

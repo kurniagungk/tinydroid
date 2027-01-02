@@ -70,7 +70,7 @@ fn renumber(d: &mut [u8], kind: u32, f: &mut dyn FnMut(u32) -> Option<u32>) {
 fn clear(vm: &mut Vm, p: &mut Parcel) { for g in p.objs.drain(..) { vm.drop_global(g); } p.d = Vec::new(); p.pos = 0; for fd in std::mem::take(&mut p.fds) { let _ = crate::a64::proc::close(vm, fd); } p.anys.clear(); }
 
 // ---- looper ----
-pub enum Cb { Vsync(u32), Input(u32, InputEv), Call(u32, &'static str, &'static str, Vec<u32>) }
+pub enum Cb { Vsync(u32), Input(u32, InputEv), Call(u32, &'static str, &'static str, Vec<u32>), CallObj(u32, &'static str, &'static str, Vec<u32>, u32) }
 #[derive(Clone, Copy, Debug)]
 /// `time` in ns, `meta`: what is held with a key, and with a finger (`key` is 0) which one it is: 0 for that of the mouse, others for keys that stand for one (keymap.rs)
 pub struct InputEv { pub action: i32, pub x: f32, pub y: f32, pub time: i64, pub key: i32, pub meta: i32 }
@@ -406,6 +406,9 @@ pub fn register(n: &mut Nats) {
             "typing" => { crate::keymap::typing(vm, v == "1"); vm.ext.fw.cmds.push(s.clone()); }
             // the windows have their new size: show them
             "seen" => { let w = &mut vm.ext.fw.screen.wait; *w = (*w).min(1); }
+            "recorder" if v.strip_prefix("pause ") == Some(vm.ext.fw.pkg.as_str()) => { super::recorder::end(vm, true); super::camera_device::stop(vm); }
+            "camera" if v == "stop" => super::camera::stop_all(vm),
+            "mic" if v == "stop" => super::mic::stop_all(vm),
             _ => vm.ext.fw.cmds.push(s.clone()),
         }
         Ok(0)

@@ -13,6 +13,18 @@ fn main() {
         for f in ["rc", "ico", "manifest"] { println!("cargo:rerun-if-changed=win/tinydroid.{f}"); }
         println!("cargo:rustc-link-arg-bins={}", if made { own } else { format!("{win}/tinydroid.o") });
     }
+    println!("cargo:rerun-if-changed=src/camera/mac_av.m");
+    println!("cargo:rerun-if-changed=src/movie.m");
+    println!("cargo:rerun-if-changed=src/mic/mac_mic.m");
+    #[cfg(target_os = "macos")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let mut b = cc::Build::new();
+        b.file("src/camera/mac_av.m").file("src/mic/mac_mic.m").file("src/movie.m").flag("-fobjc-arc").flag("-fblocks").opt_level(2);
+        b.compile("td_cam_mac");
+        for fw in ["AVFoundation", "AudioToolbox", "CoreAudio", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "VideoToolbox"] {
+            println!("cargo:rustc-link-lib=framework={fw}");
+        }
+    }
     println!("cargo:rerun-if-env-changed=TINYDROID_OWN");
     let own = std::env::var("TINYDROID_OWN").unwrap_or_default();
     if !own.is_empty() { println!("cargo:rerun-if-changed={own}"); }

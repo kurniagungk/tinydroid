@@ -9,6 +9,11 @@ pub fn register(n: &mut Nats) {
     n.n("nativeSetOperationParameter", |_, _| Ok(-1i32 as u32 as u64));
     n.class("Landroid/hardware/SystemSensorManager$BaseEventQueue;");
     for s in ["nativeInitBaseEventQueue", "nativeEnableSensor", "nativeDisableSensor", "nativeDestroySensorEventQueue", "nativeFlushSensor", "nativeInjectSensorData"] { n.n(s, |_, _| Ok(0)); }
+    // the device never turns, but it can say so at once instead of leaving an app waiting for a sensor that is not there
+    n.class("Landroid/view/OrientationEventListener;");
+    n.n("canDetectOrientation", |_, _| Ok(1));
+    n.n("enable", |vm, a| { let o = a.r(0); let c = vm.boot("Landroid/view/OrientationEventListener;"); let m = vm.method(c, "onOrientationChanged", "(I)V"); let m = vm.select(vm.heap.class_of(o), m); Err(Trap::call(m, &[o, 0]).then(|_, _, _| Ok(0), &[], 0)) });
+    n.n("disable", |_, _| Ok(0));
     // none: which volume belongs to what sounds is then said by the usual table (AudioAttributes)
     n.class("Landroid/media/audiopolicy/AudioProductStrategy;"); n.n("native_list_audio_product_strategies", |_, _| Ok(0));
     n.class("Landroid/media/audiopolicy/AudioVolumeGroup;"); n.n("native_list_audio_volume_groups", |_, _| Ok(0));
@@ -22,14 +27,7 @@ pub fn register(n: &mut Nats) {
     for s in ["native_setup", "native_finalize"] { n.n(s, |_, _| Ok(0)); }
     n.class("Landroid/media/AudioPortEventHandler;");
     for s in ["native_setup", "native_finalize"] { n.n(s, |_, _| Ok(0)); }
-    n.class("Landroid/hardware/Camera;");
-    n.n("getNumberOfCameras", |_, _| Ok(0));
-    n.n("_getCameraInfo", |_, _| err("Ljava/lang/RuntimeException;", "Fail to get camera info"));
-    // nothing to record with either: it can be set up, but does not begin
-    n.class("Landroid/media/MediaRecorder;");
-    for s in ["native_init", "native_setup", "native_reset", "native_finalize", "release", "setParameter", "setAudioSource", "setVideoSource", "setOutputFormat", "setAudioEncoder", "setVideoEncoder", "setVideoSize", "setVideoFrameRate", "setMaxDuration", "setMaxFileSize", "_setOutputFile", "getMaxAmplitude", "setPrivacySensitive", "isPrivacySensitive"] { n.n(s, |_, _| Ok(0)); }
-    n.n("_prepare", |_, _| err("Ljava/io/IOException;", "prepare failed."));
-    for s in ["start", "stop", "pause", "resume", "getSurface"] { n.n(s, |_, _| err("Ljava/lang/IllegalStateException;", "nothing is being recorded")); }
+    // (Camera1 lives in fw::camera so it can opt in to host webcams)
     // no way to play what is locked: apps hear of no scheme, and those that want one all the same are told so
     n.class("Landroid/media/MediaDrm;");
     for s in ["native_init", "native_release", "isCryptoSchemeSupportedNative"] { n.n(s, |_, _| Ok(0)); }

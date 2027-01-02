@@ -196,6 +196,21 @@ impl Vt {
 /// Something for the main looper to do before it looks at messages.
 pub fn deliver(vm: &mut Vm, c: Cb) -> NRes {
     match c {
+        Cb::CallObj(g, cls, sig, extra, obj_g) => {
+            let c = vm.boot(cls);
+            let (n, d) = sig.split_at(sig.find('(').unwrap());
+            let mut m = vm.method(c, n, d);
+            let o = vm.globals[g as usize];
+            let obj = if obj_g == 0 { 0 } else { vm.globals[obj_g as usize] };
+            vm.drop_global(g);
+            if obj_g != 0 { vm.drop_global(obj_g); }
+            if o == 0 { return Ok(0); }
+            if vm.mth(m).access() & crate::class::ACC_STATIC == 0 { m = vm.select(vm.heap.class_of(o), m); }
+            let mut v = vec![o];
+            v.extend(extra);
+            v.push(obj);
+            Err(Trap::call(m, &v))
+        }
         Cb::Call(g, cls, sig, extra) => {
             let c = vm.boot(cls);
             let (n, d) = sig.split_at(sig.find('(').unwrap());

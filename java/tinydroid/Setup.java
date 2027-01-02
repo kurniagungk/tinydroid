@@ -112,6 +112,8 @@ public final class Setup extends Activity {
         t.setPadding(dp(20), 0, dp(20), dp(8));
         l.addView(t);
         section(l, tr("Device"));
+        row(l, tr("Camera"), tr("Off by default. Lets apps ask to use your computer's webcam. Applies from the next app you open."), false, Prefs::camera, () -> Prefs.camera(!Prefs.camera()));
+        row(l, tr("Microphone"), tr("Off by default. Lets apps ask to use your computer's microphone. Applies from the next app you open."), false, Prefs::mic, () -> Prefs.mic(!Prefs.mic()));
         row(l, tr("Language and time"), tr("Language, region, time zone and clock. Until you choose something, they are the same as on this computer."), false, null, () -> startActivity(new Intent().setClassName("android", Place.PAGE)));
         row(l, tr("Dark mode"), tr("Apps that follow the system become dark at once. Others have a choice of their own in their settings."), false, Prefs::dark, () -> Prefs.dark(!Prefs.dark()));
         section(l, tr("Status bar"));

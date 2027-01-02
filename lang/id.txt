@@ -926,6 +926,21 @@ Tidak ada telepon di sini
 This device has no camera
 Tidak ada kamera di sini
 
+Allow {0} to take pictures and record video?
+Izinkan {0} mengambil gambar dan merekam video?
+
+Allow {0} to record audio?
+Izinkan {0} merekam audio?
+
+Microphone
+Mikrofon
+
+Off by default. Lets apps ask to use your computer's webcam. Applies from the next app you open.
+Nonaktif secara default. Mengizinkan aplikasi meminta akses ke kamera komputer. Berlaku saat aplikasi berikutnya dibuka.
+
+Off by default. Lets apps ask to use your computer's microphone. Applies from the next app you open.
+Nonaktif secara default. Mengizinkan aplikasi meminta akses ke mikrofon komputer. Berlaku saat aplikasi berikutnya dibuka.
+
 There is no SMS app yet
 Belum ada aplikasi untuk SMS
 

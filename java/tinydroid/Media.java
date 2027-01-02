@@ -24,6 +24,20 @@ public final class Media extends ContentProvider implements Index.Told {
     private static Media here;
     private static Media get() { if (here == null) Store.provider(Store.MEDIA); return here; }
     static File real(String p) { return new File(p.startsWith("/sdcard") ? Store.ROOT + p.substring(7) : p.startsWith("/storage/self/primary") ? Store.ROOT + p.substring(21) : p); }
+    static boolean movieOutput(String path) {
+        String pkg = Pm.get().app.packageName;
+        Who o = new Who(pkg, false);
+        String file = real(path).getPath();
+        for (String folder : new String[] { "data", "media", "obb" }) {
+            String root = Index.ROOT + "/Android/" + folder + "/";
+            if (file.startsWith(root)) return file.startsWith(root + pkg + "/");
+        }
+        if (o.write) return true;
+        // A recorder can prepare a newly created file before the next storage notification.
+        Media m = get();
+        try { m.ix.sync(); } finally { m.flush(); }
+        return m.text("SELECT _id FROM files WHERE _data=? AND (owner_package_name=? OR _id IN (SELECT item FROM grants WHERE package=? AND write=1))", file, pkg, pkg) != null;
+    }
     /** The address of a file, for an app that somebody gives it to: it may open it from now on. */
     static Uri uri(File f) {
         Media m = get();
@@ -112,6 +126,13 @@ public final class Media extends ContentProvider implements Index.Told {
         ix.sync();
         SQLiteDatabase d = ix.open();
         try (Cursor c = d.rawQuery("SELECT _id, media_type FROM files WHERE _data=?", new String[] { p })) { return c.moveToFirst() ? at(volume, c.getInt(1), c.getLong(0)) : null; } finally { ix.done(); flush(); }
+    }
+    /** The file behind a media id, for whoever was given the path of its address instead of the file. */
+    static String byId(long id) {
+        Media m = get();
+        m.ix.sync();
+        SQLiteDatabase d = m.ix.open();
+        try (Cursor c = d.rawQuery("SELECT _data FROM files WHERE _id=?", new String[] { "" + id })) { return c.moveToFirst() ? c.getString(0) : null; } finally { m.ix.done(); m.flush(); }
     }
 
     // ---- columns ----

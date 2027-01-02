@@ -1,9 +1,11 @@
 package id.tinydroid.suite;
 
+import android.content.ContentValues;
 import android.content.res.AssetFileDescriptor;
 import android.media.*;
 import android.net.Uri;
 import android.os.*;
+import android.provider.MediaStore;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -45,6 +47,12 @@ class Sound {
             // again and again, and what is not sound at all
             MediaPlayer p = MediaPlayer.create(s, R.raw.ogg_stereo); p.setLooping(true); p.start(); Thread.sleep(1300); eq(p.isPlaying(), true); eq(p.getCurrentPosition() < 510, true); p.stop(); p.release();
             File f = new File(s.getCacheDir(), "other.mp3"); Suite.write(f, "this is no music, only some words that are long enough"); MediaPlayer q = new MediaPlayer(); q.setDataSource(f.getPath()); try { q.prepare(); eq(1, 2); } catch (IOException e) { } q.release(); f.delete();
+            // a player given the path of a media address (/audio/media/id/name) plays the file behind the id
+            ContentValues v = new ContentValues(); v.put(MediaStore.Audio.Media.DISPLAY_NAME, "tone.mp3"); v.put(MediaStore.Audio.Media.MIME_TYPE, "audio/mpeg");
+            Uri u = s.getContentResolver().insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, v);
+            try (OutputStream o = s.getContentResolver().openOutputStream(u)) { o.write(Suite.all(s.getResources().openRawResource(R.raw.mp3_mono))); }
+            MediaPlayer r = new MediaPlayer(); r.setDataSource(u.getPath() + "/tone.mp3"); r.prepare(); near(r.getDuration(), 1000, 60); r.release();
+            s.getContentResolver().delete(u, null, null);
         });
         s.test("sound codecs", () -> {
             // the MP3 file taken apart by hand: 44100 Hz, two channels, 64 kbit/s, 208 or 209 bytes a frame; the first one is only a note

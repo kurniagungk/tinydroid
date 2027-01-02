@@ -294,12 +294,30 @@ public abstract class Pm extends IPackageManager.Stub {
     /** With a SIM card this is a phone, without one a tablet: apps that want a number ask for it. */
     private static final String[] PHONE = { "android.hardware.telephony", "android.hardware.telephony.gsm" };
     private static boolean phone() { return "READY".equals(android.os.SystemProperties.get("gsm.sim.state")); }
+    private static boolean mic() { return "true".equals(android.os.SystemProperties.get("tinydroid.mic")); }
+    private static final String[] CAMERA = { PackageManager.FEATURE_CAMERA_ANY, PackageManager.FEATURE_CAMERA, PackageManager.FEATURE_CAMERA_FRONT };
+    private static int cameraFeatures() {
+        int count = android.hardware.Camera.getNumberOfCameras(), flags = count == 0 ? 0 : 1;
+        for (int i = 0; i < count; i++) {
+            android.hardware.Camera.CameraInfo info = new android.hardware.Camera.CameraInfo();
+            try { android.hardware.Camera.getCameraInfo(i, info); } catch (RuntimeException e) { continue; }
+            flags |= info.facing == android.hardware.Camera.CameraInfo.CAMERA_FACING_FRONT ? 4 : 2;
+        }
+        return flags;
+    }
+    private static boolean cameraFeature(String name) {
+        int index = Arrays.asList(CAMERA).indexOf(name);
+        return index >= 0 && (cameraFeatures() & (1 << index)) != 0;
+    }
     private static ArrayList<String> features() { ArrayList<String> l = new ArrayList<>(Arrays.asList(FEATURES)); if (Boot.tv()) { l.removeAll(NO_TV); Collections.addAll(l, TV); } return l; }
-    public boolean hasSystemFeature(String f, int v) { return features().contains(f) || (PHONE[0].equals(f) || PHONE[1].equals(f)) && phone() || f.equals(PackageManager.FEATURE_WEBVIEW) && WebEngine.able(); }
+    public boolean hasSystemFeature(String f, int v) { return features().contains(f) || (PHONE[0].equals(f) || PHONE[1].equals(f)) && phone() || cameraFeature(f) || PackageManager.FEATURE_MICROPHONE.equals(f) && mic() || f.equals(PackageManager.FEATURE_WEBVIEW) && WebEngine.able(); }
     public ParceledListSlice getSystemAvailableFeatures() {
         ArrayList<FeatureInfo> l = new ArrayList<>();
         ArrayList<String> n = features();
         if (phone()) Collections.addAll(n, PHONE);
+        int cameras = cameraFeatures();
+        for (int i = 0; i < CAMERA.length; i++) if ((cameras & (1 << i)) != 0) n.add(CAMERA[i]);
+        if (mic()) n.add(PackageManager.FEATURE_MICROPHONE);
         if (WebEngine.able()) n.add(PackageManager.FEATURE_WEBVIEW);
         for (String s : n) { FeatureInfo f = new FeatureInfo(); f.name = s; l.add(f); }
         FeatureInfo gl = new FeatureInfo(); gl.reqGlEsVersion = 0x30000; l.add(gl);

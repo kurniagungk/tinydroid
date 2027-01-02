@@ -646,7 +646,10 @@ public final class Player implements Runnable {
         if (LOG) x.log("source " + path);
         if (path.startsWith("http://") || path.startsWith("https://")) { x.source(x.new Web(path, keys, values)); return; }
         if (path.startsWith("content://settings/")) { x.source(new App(new Bell(!path.contains("notification")))); return; }
-        try (java.io.FileInputStream f = new java.io.FileInputStream(path.startsWith("file://") ? android.net.Uri.parse(path).getPath() : path)) { x.source(new Fd(f.getFD(), 0, f.getChannel().size())); }
+        String file = path.startsWith("file://") || path.startsWith("content://") ? android.net.Uri.parse(path).getPath() : path;
+        // The path of a media address (/external/audio/media/35/name) is not a file; the number in it names the file.
+        for (String kind : new String[] { "/audio/media/", "/video/media/", "/images/media/" }) { int at = file.indexOf(kind); if (at < 0) continue; String pre = file.substring(0, at); if (!(pre.isEmpty() || pre.equals("/external") || pre.equals("/external_primary") || pre.equals("/internal") || pre.equals("/internal_primary") || pre.equals("/none"))) continue; int s = at + kind.length(), end = s; while (end < file.length() && Character.isDigit(file.charAt(end))) end++; if (end > s && (end == file.length() || file.charAt(end) == '/')) { String real = Media.byId(Long.parseLong(file.substring(s, end))); if (real != null) file = real; } break; }
+        try (java.io.FileInputStream f = new java.io.FileInputStream(file)) { x.source(new Fd(f.getFD(), 0, f.getChannel().size())); }
     }
     static void _setDataSource(MediaPlayer p, FileDescriptor fd, long off, long len) throws IOException {
         long size;

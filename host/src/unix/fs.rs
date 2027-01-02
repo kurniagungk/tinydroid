@@ -240,6 +240,28 @@ fn last() -> i32 { e(std::io::Error::last_os_error()) }
 pub use sys::names;
 pub use mem::reclaim;
 impl Fs for HostFs {
+    #[cfg(target_os = "macos")]
+    fn movie_target(&self, h: u32) -> Option<tinydroid_core::vfs::MovieTarget> {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::FromRawFd};
+        let fd = self.fd(h).ok()?;
+        let mut path = [0u8; libc::PATH_MAX as usize];
+        if unsafe { libc::fcntl(fd, libc::F_GETPATH, path.as_mut_ptr()) } < 0 { return None; }
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&path[..path.iter().position(|&b| b == 0)?]));
+        let storage = std::path::Path::new(&self.data).join("storage/emulated/0");
+        if !storage.canonicalize().is_ok_and(|root| path.starts_with(root)) && !self.pc.as_ref().is_some_and(|root| !root.is_empty() && path.starts_with(root)) { return None; }
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 { return None; }
+        let mut file = unsafe { std::fs::File::from_raw_fd(dup) };
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() != 0 || meta.nlink() != 1 { return None; }
+        Some(Box::new(move |input| {
+            use std::io::Seek;
+            if file.metadata().map_or(true, |m| m.len() != 0 || m.nlink() != 1) || file.rewind().is_err() { return false; }
+            if std::io::copy(input, &mut file).and_then(|_| file.sync_all()).is_ok() { return true; }
+            let _ = file.set_len(0);
+            false
+        }))
+    }
     fn open(&mut self, path: &str, flags: i32, mode: u32) -> Result<u32, i32> {
         self.letters(path, false);
         let (p, w) = self.real(path);
@@ -384,6 +406,31 @@ impl Fs for HostFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn movie_target_through_named_storage() {
+        let _alone = crate::ahead::tests::ALONE.lock();
+        let root = std::env::temp_dir().join(format!("tinydroid-video-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut fs = Named::new(Box::new(HostFs::new("/", root.to_str().unwrap())));
+        let path = "/storage/emulated/0/DCIM/clip.mp4";
+        let h = fs.open(path, O_CREAT | 2, 0o600).unwrap();
+        let save = fs.movie_target(h).expect("writable movie");
+        fs.close(h);
+        assert!(save(&mut &b"test"[..]));
+        assert_eq!(std::fs::read(root.join(&path[1..])).unwrap(), b"test");
+        let h = fs.open("/storage/emulated/0/DCIM/part", O_CREAT | 2, 0o600).unwrap();
+        assert!(fs.part(h, 0, 1, 1));
+        assert!(fs.movie_target(h).is_none());
+        fs.close(h);
+        let h = fs.open("/data/local/tmp/out", O_CREAT | 2, 0o600).unwrap();
+        assert!(fs.movie_target(h).is_none());
+        fs.close(h);
+        drop(fs);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// What had to move from memory to the disk is there after the next start, too; what nothing leads to is not.
     #[test]
     fn a_cache_that_is_half_on_the_disk() {

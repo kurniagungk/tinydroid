@@ -292,6 +292,48 @@ pub struct Known {
 /// pixel, the first one red, or blue if `turned`.
 #[derive(Clone, Copy)]
 pub struct Sheets { pub to: *mut u8, pub last: Option<*const u8>, pub stride: usize, pub turned: bool }
+pub struct MovieConfig {
+    pub w: u32, pub h: u32, pub fps: u32, pub rotation: u32, pub bitrate: u32,
+    pub rate: u32, pub channels: u32, pub audio_bitrate: u32, pub limit: u64,
+}
+
+pub struct VideoEncConfig {
+    pub w: u32, pub h: u32, pub fps: u32, pub bitrate: u32, pub key_interval: u32,
+}
+
+pub struct AudioEncConfig {
+    pub rate: u32, pub channels: u32, pub bitrate: u32,
+}
+
+pub struct EncodedPacket {
+    pub data: Vec<u8>, pub pts_us: i64, pub key: bool,
+}
+
+pub trait VideoEncoder {
+    fn encode_i420(&mut self, y: &[u8], y_stride: usize, u: &[u8], u_stride: usize, v: &[u8], v_stride: usize, pts_ns: i64) -> bool;
+    fn flush(&mut self);
+    fn csd(&self, index: usize) -> Option<Vec<u8>>;
+    fn pop(&mut self) -> Option<EncodedPacket>;
+}
+
+pub trait AudioEncoder {
+    fn encode_pcm(&mut self, pcm: &[i16], pts_us: i64) -> bool;
+    fn flush(&mut self);
+    fn csd0(&self) -> Option<Vec<u8>>;
+    fn pop(&mut self) -> Option<EncodedPacket>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AudioWrite { Written, Busy, Failed }
+
+pub trait Movie {
+    fn near_limit(&self) -> bool;
+    fn write_video_nv21(&mut self, buf: &[u8], w: u32, h: u32, pts_ns: u64) -> bool;
+    fn write_audio_pcm(&mut self, samples: &[i16], pts_ns: u64) -> AudioWrite;
+    fn finish(self: Box<Self>) -> bool;
+    fn abort(self: Box<Self>);
+}
+
 pub trait Host {
     fn now(&self) -> u64; // monotonic nanoseconds
     fn wall_ms(&self) -> i64;
@@ -399,6 +441,34 @@ pub trait Host {
     fn net_belled(&mut self) -> bool { false }
     /// Has something happened to any of them since the last question?
     fn net_rang(&mut self) -> bool { false }
+    /// Available cameras on this computer (empty when disabled or unsupported).
+    fn cameras(&mut self) -> Vec<crate::fw::camera::CamInfo> { vec![] }
+    /// Open camera `id` at the requested size and max fps; returns negotiated `(w, h, fps)`.
+    fn cam_open(&mut self, _id: u32, _w: u32, _h: u32, _fps: u32) -> Result<(u32, u32, u32), String> { Err("no camera".into()) }
+    /// Start capturing frames from camera `id`.
+    fn cam_start(&mut self, _id: u32) -> Result<(), String> { Err("no camera".into()) }
+    /// Non-blocking pull of the newest NV21 frame into `dst`. Returns `Ok(Some((w, h, pts_ns)))` for a new frame.
+    fn cam_pull(&mut self, _id: u32, _dst: &mut Vec<u8>) -> Result<Option<(u32, u32, i64)>, String> { Ok(None) }
+    /// Stop capturing frames from camera `id`.
+    fn cam_stop(&mut self, _id: u32) {}
+    /// Close and release camera `id`.
+    fn cam_close(&mut self, _id: u32) {}
+    fn can_record_video(&self) -> bool { false }
+    fn movie_open(&mut self, _out: crate::vfs::MovieTarget, _config: &MovieConfig) -> Option<Box<dyn Movie>> { None }
+    fn can_encode_video(&self) -> bool { false }
+    fn video_encoder(&mut self, _config: &VideoEncConfig) -> Option<Box<dyn VideoEncoder>> { None }
+    fn can_encode_audio(&self) -> bool { false }
+    fn audio_encoder(&mut self, _config: &AudioEncConfig) -> Option<Box<dyn AudioEncoder>> { None }
+    /// Open the default host microphone at the requested sample rate and channel count; returns negotiated `(rate, ch)`.
+    fn mic_open(&mut self, _rate: u32, _ch: u32) -> Result<(u32, u32), String> { Err("no microphone".into()) }
+    /// Start capturing audio samples from the host microphone.
+    fn mic_start(&mut self) -> Result<(), String> { Err("no microphone".into()) }
+    /// Non-blocking drain of interleaved 16-bit PCM samples into `dst`. Returns sample count read.
+    fn mic_pull(&mut self, _dst: &mut Vec<i16>) -> Result<usize, String> { Ok(0) }
+    /// Stop capturing audio samples from the host microphone.
+    fn mic_stop(&mut self) {}
+    /// Close and release the host microphone.
+    fn mic_close(&mut self) {}
 }
 
 /// A program to start: its file, its folder, arguments, environment, places in the files that have another name (two each: name, place), and archives with the folders in

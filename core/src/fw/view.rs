@@ -22,7 +22,7 @@ use std::rc::{Rc, Weak};
 #[derive(Default)]
 pub enum Content { #[default] None, Root(Rc<RefCell<Node>>), Buf(Rc<Bmp>), Color([f32; 3]) }
 #[derive(Default)]
-pub struct Surf { pub name: String, pub id: u64, pub x: f32, pub y: f32, pub w: i32, pub h: i32, pub z: i32, pub alpha: f32, pub sx: f32, pub sy: f32, pub flags: u32, pub parent: Option<Weak<RefCell<Surf>>>, pub rel: Option<(Weak<RefCell<Surf>>, i32)>, pub crop: Option<IRect>, pub c: Content, pub dead: bool, pub dirty: bool, locked: Option<Rc<Bmp>>, /* when it was locked, or its last picture came */ at: u64, /* canvases that are out: each of them gives the Surface's own handle back once more */ held: Vec<i64>, pub frames: u64, pub st: u32, /* the time that belongs to the picture */ pub stamp: i64, /* an ImageReader empties it */ pub line: Option<Box<super::hard::Line>> }
+pub struct Surf { pub name: String, pub id: u64, pub x: f32, pub y: f32, pub w: i32, pub h: i32, pub z: i32, pub alpha: f32, pub sx: f32, pub sy: f32, pub flags: u32, pub parent: Option<Weak<RefCell<Surf>>>, pub rel: Option<(Weak<RefCell<Surf>>, i32)>, pub crop: Option<IRect>, pub c: Content, pub dead: bool, pub dirty: bool, locked: Option<Rc<Bmp>>, /* when it was locked, or its last picture came */ at: u64, /* canvases that are out: each of them gives the Surface's own handle back once more */ held: Vec<i64>, pub frames: u64, pub st: u32, /* the time that belongs to the picture */ pub stamp: i64, /* an ImageReader empties it */ pub line: Option<Box<super::hard::Line>>, /* a MediaCodec encoder drains it */ pub enc: Option<Rc<RefCell<std::collections::VecDeque<(Rc<Bmp>, i64)>>>> }
 impl Surf {
     pub fn opaque(&self) -> bool { self.flags & OPAQUE != 0 }
     /// One that is not on the screen by itself
@@ -33,6 +33,7 @@ const HIDDEN: u32 = 4;
 const OPAQUE: u32 = 2;
 /// Nobody may take a picture of it (WindowManager.LayoutParams.FLAG_SECURE)
 const SECRET: u32 = 0x80;
+pub fn sf_of(h: i64) -> &'static SurfRc { sf(h) }
 fn sf(h: i64) -> &'static SurfRc { unsafe { &*(h as usize as *const SurfRc) } }
 /// The end of a Surface's handle. Java forgets the number (`mNativeObject`) only after this, and in between another thread may take it from there: a decoder
 /// that stops, for one. So the window goes at once, but until this thread comes here again, or is over, the number leads to one that is dead (its id is 0).
@@ -709,8 +710,17 @@ struct Observer { weak: u32, q: VecDeque<Vec<u64>>, lost: u64 }
 fn px(h: i64) -> &'static mut Proxy { unsafe { &mut *(h as usize as *mut Proxy) } }
 fn unref_root(p: &Proxy) { if let Some(s) = &p.surf { let mut b = s.borrow_mut(); if let Content::Root(n) = &b.c { if Rc::ptr_eq(n, &p.root) { b.c = Content::None; } } } }
 
-fn native_of(vm: &Vm, o: Ref, f: &str) -> i64 { if o == 0 { 0 } else { vm.get_field(o, f) as i64 } }
+pub(super) fn native_of(vm: &Vm, o: Ref, f: &str) -> i64 { if o == 0 { 0 } else { vm.get_field(o, f) as i64 } }
 /// Push a finished buffer into a surface; for a SurfaceTexture tell its listener.
+pub(super) fn queue_jpeg(vm: &mut Vm, s: &SurfRc, data: Vec<u8>, w: i32, h: i32, stamp: i64) {
+    let weak = {
+        let mut s = s.borrow_mut();
+        let Some(line) = s.line.as_mut() else { return };
+        line.add_jpeg(data, w, h, stamp);
+        line.weak
+    };
+    tell(vm, weak, "Landroid/media/ImageReader;", "postEventFromNative(Ljava/lang/Object;)V", "mListenerHandler");
+}
 pub fn queue(vm: &mut Vm, s: &SurfRc, b: Rc<Bmp>) { let now = vm.host.now() as i64; queue_at(vm, s, b, now) }
 /// The same with the time that its producer gave it: apps that work on videos go by that
 pub fn queue_at(vm: &mut Vm, s: &SurfRc, b: Rc<Bmp>, stamp: i64) {
@@ -719,7 +729,13 @@ pub fn queue_at(vm: &mut Vm, s: &SurfRc, b: Rc<Bmp>, stamp: i64) {
     vm.hurry(-8);
     if let Some(f) = &b.yuv { f.look(); }
     let now = vm.host.now();
-    let reader = { let mut m = s.borrow_mut(); m.stamp = stamp; m.frames += 1; m.line.as_mut().map(|l| { l.add(b.clone(), stamp); l.weak }) };
+    let (reader, enc) = { let mut m = s.borrow_mut(); m.stamp = stamp; m.frames += 1; (m.line.as_mut().map(|l| { l.add(b.clone(), stamp); l.weak }), m.enc.clone()) };
+    if let Some(q) = enc {
+        let mut q = q.borrow_mut();
+        while q.len() >= 8 { q.pop_front(); }
+        q.push_back((b, stamp));
+        return;
+    }
     if let Some(w) = reader { return tell(vm, w, "Landroid/media/ImageReader;", "postEventFromNative(Ljava/lang/Object;)V", "mListenerHandler"); }
     let st = { let mut m = s.borrow_mut(); m.c = Content::Buf(b); m.dirty = true; m.at = now; if m.st != 0 { vm.ext.fw.pictures += 1; } if m.w == 0 { if let Content::Buf(b) = &m.c { let (w, h) = (b.w, b.h); m.w = w; m.h = h; } } m.st };
     if st != 0 { tell(vm, st, "Landroid/graphics/SurfaceTexture;", "postEventFromNative(Ljava/lang/ref/WeakReference;)V", "mOnFrameAvailableHandler"); } else { rt_schedule(vm); }

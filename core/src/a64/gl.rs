@@ -118,7 +118,7 @@ pub fn functions(r: &mut dyn Table) {
         let kind = if x!(c, 0) as u32 == 0x8d65 { 4 } else { 0 };
         let n = if g.gpu.is_some() { crate::gl::host::bound(g, kind != 0) } else { g.bound(kind) };
         match i {
-            Image::Hard(h) => if n != 0 { into_tex(g, &h.b, n, kind); },
+            Image::Hard(h) => if n != 0 { into_tex_flipped(g, &h.b, n, kind); },
             Image::Tex(l) if g.gpu.is_none() => { if g.being(n) { g.flush(); } g.dirty = true; g.s().tex.get_mut(&n).unwrap().join(l); }
             Image::Card(t) if crate::gl::host::same(g, x!(c, 0) as u32, &t) => {}
             _ => { g.fail(crate::gl::INVALID_OPERATION); vm.log(5, "gl", "an image of a texture that is out of reach of this context: nothing is seen of it"); }

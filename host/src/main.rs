@@ -16,6 +16,7 @@ mod adb;
 #[cfg(any(windows, target_os = "linux", test))]
 mod bar;
 mod big;
+mod camera;
 mod cold;
 mod console;
 mod disk;
@@ -23,6 +24,9 @@ mod fonts;
 #[cfg(any(windows, test))]
 mod gamepad;
 mod link;
+mod mic;
+#[cfg(target_os = "macos")]
+mod movie;
 mod net;
 mod one;
 // (what processors of Intel and AMD say is not asked on others)
@@ -61,7 +65,7 @@ use tinydroid_core::tr;
 /// Where the picture goes
 #[derive(Clone)]
 enum View { Nowhere, Front(std::rc::Rc<std::cell::RefCell<dyn serve::Front>>), #[cfg(windows)] Window }
-struct H { data: String, /* a file with code that is being written (vault.rs) */ shelf: Option<std::fs::File>, t0: std::time::Instant, seen: std::cell::Cell<(u64, u64)>, quiet: i32, net: net::Net, sound: std::rc::Rc<std::cell::RefCell<Sound>>, view: View, fonts: fonts::Fonts }
+struct H { data: String, /* a file with code that is being written (vault.rs) */ shelf: Option<std::fs::File>, t0: std::time::Instant, seen: std::cell::Cell<(u64, u64)>, quiet: i32, net: net::Net, sound: std::rc::Rc<std::cell::RefCell<Sound>>, camera: camera::CameraHost, mic: mic::MicHost, view: View, fonts: fonts::Fonts }
 /// The test app has said that it is done.
 static SUITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// What the device plays, on its way to the window
@@ -143,6 +147,29 @@ impl Host for H {
     fn web_kb(&self) -> u64 { web::kb() }
     fn net_belled(&mut self) -> bool { self.net.rang || os::sock::belled() }
     fn net_rang(&mut self) -> bool { std::mem::take(&mut self.net.rang) | os::sock::rang() }
+    fn cameras(&mut self) -> Vec<tinydroid_core::fw::camera::CamInfo> { self.camera.cameras() }
+    fn cam_open(&mut self, id: u32, w: u32, h: u32, fps: u32) -> Result<(u32, u32, u32), String> { self.camera.open(id, w, h, fps) }
+    fn cam_start(&mut self, id: u32) -> Result<(), String> { self.camera.start(id) }
+    fn cam_pull(&mut self, id: u32, dst: &mut Vec<u8>) -> Result<Option<(u32, u32, i64)>, String> { self.camera.pull(id, dst) }
+    fn cam_stop(&mut self, id: u32) { self.camera.stop(id) }
+    fn cam_close(&mut self, id: u32) { self.camera.close(id) }
+    fn mic_open(&mut self, rate: u32, ch: u32) -> Result<(u32, u32), String> { self.mic.open(rate, ch) }
+    fn mic_start(&mut self) -> Result<(), String> { self.mic.start() }
+    fn mic_pull(&mut self, dst: &mut Vec<i16>) -> Result<usize, String> { self.mic.pull(dst) }
+    fn mic_stop(&mut self) { self.mic.stop() }
+    #[cfg(target_os = "macos")]
+    fn can_record_video(&self) -> bool { true }
+    #[cfg(target_os = "macos")]
+    fn movie_open(&mut self, out: tinydroid_core::vfs::MovieTarget, c: &tinydroid_core::vm::MovieConfig) -> Option<Box<dyn tinydroid_core::vm::Movie>> { movie::open(out, c) }
+    #[cfg(target_os = "macos")]
+    fn can_encode_video(&self) -> bool { true }
+    #[cfg(target_os = "macos")]
+    fn video_encoder(&mut self, c: &tinydroid_core::vm::VideoEncConfig) -> Option<Box<dyn tinydroid_core::vm::VideoEncoder>> { movie::video_encoder(c) }
+    #[cfg(target_os = "macos")]
+    fn can_encode_audio(&self) -> bool { true }
+    #[cfg(target_os = "macos")]
+    fn audio_encoder(&mut self, c: &tinydroid_core::vm::AudioEncConfig) -> Option<Box<dyn tinydroid_core::vm::AudioEncoder>> { movie::audio_encoder(c) }
+    fn mic_close(&mut self) { self.mic.close() }
 }
 pub const JARS: &[&str] = &["/apex/com.android.art/javalib/core-oj.jar", "/apex/com.android.art/javalib/core-libart.jar", "/apex/com.android.art/javalib/core-icu4j.jar", "/apex/com.android.art/javalib/okhttp.jar", "/apex/com.android.art/javalib/bouncycastle.jar", "/apex/com.android.art/javalib/apache-xml.jar",
     "/system/framework/ext.jar", "/system/framework/framework.jar", "/system/framework/telephony-common.jar", "/system/framework/voip-common.jar", "/system/framework/ims-common.jar", "/system/framework/framework-atb-backward-compatibility.jar",
@@ -224,6 +251,8 @@ const SAY: &str = "TINYDROID_SAY";
 fn leave(m: &mut Machine) {
     // an app that closes at once has often said why: that can be read for as long as it wanted
     if let (Some((t, at)), false, false) = (&m.vm.ext.fw.ui.toast, m.vm.ext.fw.pkg == "id.tinydroid.home", std::env::var_os(SAY).is_some()) { std::env::set_var(SAY, format!("{} {}", at.saturating_sub(m.vm.host.now()) / 1_000_000, t.replace('\0', "").chars().take(500).collect::<String>())); }
+    tinydroid_core::fw::camera::stop_all(&mut m.vm);
+    tinydroid_core::fw::mic::stop_all(&mut m.vm);
     tinydroid_core::adb::exec::end(&mut m.vm); card::end(); web::end(); m.vm.ext.files.fs.sync(); tally::keep(m); std::env::set_var("TINYDROID_WROTE", disk::keep());
 }
 /// How much went to the disk
@@ -240,6 +269,8 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --app FILE       install an APK for this run (repeatable); APKs in storage/data/app stay.
                    An archive (.xapk .apks .apkm .apk+ .zip) is installed for good, a folder with base.apk and its parts is used where it is
   --net            let apps use the network of this computer
+  --camera         allow apps to request access to a webcam (off by default)
+  --mic            allow apps to request access to the microphone (off by default)
   --proxy URL      reach it through an HTTP proxy
   --no-stats       send no statistics in this run and don't ask for a new version (docs/privacy.md); --no-telemetry is the same
   --share DIR      a folder of this computer that apps see as /sdcard/Computer
@@ -261,7 +292,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
                    What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
   --log 2..7       least important message to print";
-struct Opt { /* a window of the desktop (unix/screen.rs or mac/screen.rs) */ screen: bool, link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { /* a window of the desktop (unix/screen.rs or mac/screen.rs) */ screen: bool, camera: bool, mic: bool, link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<(u32, u32)>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
 /// A number behind an option, or the program ends saying which option wanted one: a typo is no panic
 fn num<T: std::str::FromStr>(o: &str, v: &str) -> T { match v.parse() { Ok(n) => n, Err(_) => { eprintln!("{o} wants a number, not {v:?}\n{FIRST}{HELP}"); std::process::exit(2); } } }
 /// The kinds of --trace, by name
@@ -275,7 +306,7 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { screen: false, link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { screen: false, camera: false, mic: false, link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut raw: Vec<String> = vec![];
@@ -331,6 +362,8 @@ fn main() {
             "--link" => { o.link = Some(a[i - 1..].join(" ")); break; }
             "--age" => o.age = num("--age", &v),
             "--net" => { o.cfg.net = true; i -= 1; }
+            "--camera" => { o.camera = true; i -= 1; }
+            "--mic" => { o.mic = true; i -= 1; }
             // (what an app under development or a test asks for; what the device says about itself is not to be chosen)
             "--prop" => { let (k, x) = v.split_once('=').unwrap_or((&v, "")); if !k.starts_with("debug.") && !k.starts_with("log.") { eprintln!("--prop sets debug.* and log.*, and nothing else"); std::process::exit(2); } o.cfg.props.push((k.into(), x.into())); }
             "--serve" => o.serve = Some(num("--serve", &v)),
@@ -495,7 +528,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     });
     if o.program {
         return prog::be(|lent| {
-            let host = Box::new(H { data: o.data.clone(), shelf: None, t0: std::time::Instant::now(), seen: Default::default(), /* its output is that of the program */ quiet: if cfg!(feature = "trace") && std::env::var_os("TINYDROID_LOUD").is_some() { 0 } else { 8 }, net: net::Net::new(o.cfg.net, o.proxy.clone()), sound: Default::default(), view: View::Nowhere, fonts: Default::default() });
+            let host = Box::new(H { data: o.data.clone(), shelf: None, t0: std::time::Instant::now(), seen: Default::default(), /* its output is that of the program */ quiet: if cfg!(feature = "trace") && std::env::var_os("TINYDROID_LOUD").is_some() { 0 } else { 8 }, net: net::Net::new(o.cfg.net, o.proxy.clone()), sound: Default::default(), camera: camera::CameraHost::new(false), mic: mic::MicHost::new(false), view: View::Nowhere, fonts: Default::default() });
             let mut fs = os::fs::HostFs::new(&o.sys, &o.data);
             if !o.share.is_empty() { let _ = fs.share(&o.share); }
             for x in lent.chunks(2) { fs.bind(&x[0], &x[1]); }
@@ -525,7 +558,11 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     let page = page.or(screen.map(|s| -> std::rc::Rc<std::cell::RefCell<dyn serve::Front>> { std::rc::Rc::new(std::cell::RefCell::new(s.0)) }));
     let view = match &page { Some(w) => View::Front(w.clone()), #[cfg(windows)] None if o.window => View::Window, None => View::Nowhere };
-    let host = Box::new(H { data: o.data.clone(), shelf: None, t0, seen: Default::default(), quiet: o.quiet, net: net::Net::new(o.cfg.net, o.proxy.clone()), sound: sound.clone(), view, fonts: Default::default() });
+    let cam_on = o.camera || chosen(&o.data, "camera=1");
+    if cam_on { o.cfg.props.push(("tinydroid.camera".into(), "true".into())); }
+    let mic_on = o.mic || chosen(&o.data, "mic=1");
+    if mic_on { o.cfg.props.push(("tinydroid.mic".into(), "true".into())); }
+    let host = Box::new(H { data: o.data.clone(), shelf: None, t0, seen: Default::default(), quiet: o.quiet, net: net::Net::new(o.cfg.net, o.proxy.clone()), sound: sound.clone(), camera: camera::CameraHost::new(cam_on), mic: mic::MicHost::new(mic_on), view, fonts: Default::default() });
     let mut fs = os::fs::HostFs::new(&o.sys, &o.data);
     if !o.share.is_empty() { if let Err(e) = fs.share(&o.share) { eprintln!("--share: {e}"); } }
     let mut guest = String::new();

@@ -33,14 +33,20 @@ pub fn ours(vm: &mut Vm, a: A, class: &str) -> NRes {
 }
 fn dec(h: i64) -> &'static mut Decoder { unsafe { &mut *(h as usize as *mut Decoder) } }
 fn pic(h: i64) -> &'static Rc<Shot> { unsafe { &*(h as usize as *const Rc<Shot>) } }
+type EncQueue = Rc<std::cell::RefCell<std::collections::VecDeque<(Rc<Bmp>, i64)>>>;
+struct EncState { enc: Box<dyn VideoEncoder>, q: EncQueue, surf: SurfRc }
+fn enc(h: i64) -> &'static mut EncState { unsafe { &mut *(h as usize as *mut EncState) } }
 pub fn register(n: &mut Nats) {
     n.class("Landroid/media/MediaCodecList;");
     for s in ["native_init", "native_getCodecCount", "getCodecName", "getCanonicalName", "getAttributes", "getSupportedTypes", "findCodecByName", "native_getGlobalSettings", "getCodecCapabilities"] { n.n(s, java); }
     n.class("Landroid/media/MediaCodec;");
-    for s in ["native_init", "native_setup", "native_finalize", "native_release", "native_reset", "native_setCallback", "native_enableOnFrameRenderedListener", "native_configure", "native_setSurface", "native_setInputSurface", "native_start", "native_stop", "native_flush",
+    for s in ["native_init", "native_setup", "native_finalize", "native_release", "native_reset", "native_setCallback", "native_enableOnFrameRenderedListener", "native_configure", "native_setSurface", "native_setInputSurface", "createInputSurface", "signalEndOfInputStream", "native_start", "native_stop", "native_flush",
         "native_dequeueInputBuffer", "native_queueInputBuffer", "native_dequeueOutputBuffer", "releaseOutputBuffer(IZZJ)V", "getBuffer", "getBuffers", "getImage", "getFormatNative", "getOutputFormatNative", "native_getMetrics", "getOwnCodecInfo", "getCanonicalName"] { n.n(s, java); }
     n.n("setParameters([Ljava/lang/String;[Ljava/lang/Object;)V", |_, _| Ok(0));
     n.n("setVideoScalingMode", |_, _| Ok(0));
+    // a persistent input surface is made before any codec exists; it is an encoder shaped surface with nothing attached yet
+    n.n("native_createPersistentInputSurface", |vm, _| { let c = vm.boot("Landroid/media/MediaCodec$PersistentSurface;"); let t = vm.t(); vm.ensure_init(t, c)?; let o = vm.heap.new_obj(c); let s = Surf::aside(vm, "EncoderInput", 0, 0); let h = crate::handle(Rc::new(std::cell::RefCell::new(s))); let m = vm.method(c, "<init>", "()V"); Err(Trap::call(m, &[o]).then(|vm, st, _| { vm.set_field(st[0], "mNativeObject", st[1] as u64 | (st[2] as u64) << 32); Ok(st[0] as u64) }, &[o, h as u32, (h >> 32) as u32], 1)) });
+    n.n("native_releasePersistentInputSurface", |_, _| Ok(0));
 
     n.class("Landroid/media/MediaPlayer;");
     n.n("native_init", |_, _| Ok(0));
@@ -104,4 +110,99 @@ pub fn register(n: &mut Nats) {
         for k in 0..3 { let s = (k > 0) as usize; let (b, st) = f.plane(k); for y in 0..h >> s { let n = w >> s; o[at..at + n].copy_from_slice(&f.px[b + ((t >> s) + y) * st + (l >> s)..][..n]); at += n; } }
         Ok(at as u64)
     });
+    n.n("canEncodeVideo", |vm, _| Ok(vm.host.can_encode_video() as u64));
+    n.n("encOpen", |vm, a| {
+        let c = VideoEncConfig { w: a.u(0), h: a.u(1), fps: a.u(2), bitrate: a.u(3), key_interval: a.u(4) };
+        let Some(enc) = vm.host.video_encoder(&c) else { return Ok(0) };
+        let q: EncQueue = Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+        let mut s = Surf::aside(vm, "EncoderInput", c.w as i32, c.h as i32);
+        s.enc = Some(q.clone());
+        let surf = Rc::new(std::cell::RefCell::new(s));
+        Ok(crate::handle(EncState { enc, q, surf }))
+    });
+    n.n("encSurface", |vm, a| {
+        let e = enc(a.j(0));
+        let h = crate::handle(e.surf.clone());
+        let c = vm.boot("Landroid/view/Surface;");
+        super::os::mk(vm, c, "(J)V", &[h as u32, (h >> 32) as u32])
+    });
+    n.n("encAttach", |vm, a| {
+        let e = enc(a.j(0));
+        let h = vm.get_field(a.r(2), "mNativeObject") as usize;
+        if h == 0 { return crate::natives::lang::err("Ljava/lang/IllegalArgumentException;", "Released input surface"); }
+        let s = unsafe { &*(h as *const SurfRc) };
+        let mut m = s.borrow_mut();
+        if m.enc.is_some() { return crate::natives::lang::err("Ljava/lang/IllegalStateException;", "Input surface already attached"); }
+        m.enc = Some(e.q.clone());
+        m.w = a.i(3);
+        m.h = a.i(4);
+        e.surf = s.clone();
+        Ok(0)
+    });
+    n.n("encStep", |_, a| {
+        let e = enc(a.j(0));
+        let Some((b, stamp)) = e.q.borrow_mut().pop_front() else { return Ok(0) };
+        let Some(f) = &b.yuv else { return Ok(0) };
+        f.look();
+        let [cl, ct, cw, ch] = f.crop;
+        let (y0, ys) = f.plane(0);
+        let (u0, us) = f.plane(1);
+        let (v0, vs) = f.plane(2);
+        let y_off = y0 + ct * ys + cl;
+        let u_off = u0 + (ct >> 1) * us + (cl >> 1);
+        let v_off = v0 + (ct >> 1) * vs + (cl >> 1);
+        let need_y = ys * ch.saturating_sub(1) + cw;
+        let need_u = us * (ch >> 1).saturating_sub(1) + (cw >> 1);
+        let need_v = vs * (ch >> 1).saturating_sub(1) + (cw >> 1);
+        if y_off + need_y > f.px.len() || u_off + need_u > f.px.len() || v_off + need_v > f.px.len() { return Ok(0); }
+        let ok = e.enc.encode_i420(&f.px[y_off..], ys, &f.px[u_off..], us, &f.px[v_off..], vs, stamp);
+        Ok(if ok { 1 } else { (-1i64) as u64 })
+    });
+    n.n("encCsd", |vm, a| {
+        let Some(b) = enc(a.j(0)).enc.csd(a.u(2) as usize) else { return Ok(0) };
+        Ok(vm.arr_bytes(&b) as u64)
+    });
+    n.n("encNext", |vm, a| {
+        let Some(pkt) = enc(a.j(0)).enc.pop() else { return Ok(0) };
+        let meta = a.r(2);
+        if meta != 0 && vm.heap.len(meta) >= 2 {
+            vm.heap.w64(meta, 8, pkt.pts_us as u64);
+            vm.heap.w64(meta, 16, if pkt.key { 1 } else { 0 });
+        }
+        Ok(vm.arr_bytes(&pkt.data) as u64)
+    });
+    n.n("encFlush", |_, a| { enc(a.j(0)).enc.flush(); Ok(0) });
+    n.n("encClose", |_, a| {
+        let h = a.j(0);
+        if h != 0 {
+            let e = unsafe { Box::from_raw(h as usize as *mut EncState) };
+            e.surf.borrow_mut().enc = None;
+        }
+        Ok(0)
+    });
+    fn aenc(h: i64) -> &'static mut Box<dyn AudioEncoder> { unsafe { &mut *(h as usize as *mut Box<dyn AudioEncoder>) } }
+    n.n("canEncodeAudio", |vm, _| Ok(vm.host.can_encode_audio() as u64));
+    n.n("aencOpen", |vm, a| {
+        let c = AudioEncConfig { rate: a.u(0), channels: a.u(1), bitrate: a.u(2) };
+        Ok(vm.host.audio_encoder(&c).map_or(0, crate::handle))
+    });
+    n.n("aencPush", |_, a| {
+        let ptr = a.j(2) as usize as *const i16;
+        let samples = a.u(4) as usize / 2;
+        if ptr.is_null() || samples == 0 { return Ok(1); }
+        let pcm = unsafe { std::slice::from_raw_parts(ptr, samples) };
+        Ok(aenc(a.j(0)).encode_pcm(pcm, a.j(5)) as u64)
+    });
+    n.n("aencCsd", |vm, a| {
+        let Some(b) = aenc(a.j(0)).csd0() else { return Ok(0) };
+        Ok(vm.arr_bytes(&b) as u64)
+    });
+    n.n("aencNext", |vm, a| {
+        let Some(pkt) = aenc(a.j(0)).pop() else { return Ok(0) };
+        let meta = a.r(2);
+        if meta != 0 && vm.heap.len(meta) >= 1 { vm.heap.w64(meta, 8, pkt.pts_us as u64); }
+        Ok(vm.arr_bytes(&pkt.data) as u64)
+    });
+    n.n("aencFlush", |_, a| { aenc(a.j(0)).flush(); Ok(0) });
+    n.n("aencClose", |_, a| { let h = a.j(0); if h != 0 { unsafe { drop(Box::from_raw(h as usize as *mut Box<dyn AudioEncoder>)); } } Ok(0) });
 }

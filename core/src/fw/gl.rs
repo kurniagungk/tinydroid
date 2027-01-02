@@ -300,13 +300,18 @@ pub fn update_tex(vm: &mut Vm, s: &SurfRc) {
     into_tex(c, &b, n, 4);
 }
 /// A picture becomes a texture: what `kind` is bound to under the name `n` (see Context::bound).
-pub fn into_tex(c: &mut Context, b: &Rc<Bmp>, n: u32, kind: usize) {
+pub fn into_tex(c: &mut Context, b: &Rc<Bmp>, n: u32, kind: usize) { into_tex_mode(c, b, n, kind, false); }
+/// Same as `into_tex`, with rows flipped vertically for OpenGL bottom-left EGLImage consumers (no SurfaceTexture transform matrix).
+pub fn into_tex_flipped(c: &mut Context, b: &Rc<Bmp>, n: u32, kind: usize) { into_tex_mode(c, b, n, kind, true); }
+fn into_tex_mode(c: &mut Context, b: &Rc<Bmp>, n: u32, kind: usize, flip: bool) {
     c.dirty = true;
     if c.gpu.is_some() {
         // the app turns it, with the matrix of the SurfaceTexture
         let level; let b = match &b.yuv { Some(f) if f.turn != 0 => { level = Rc::new(Bmp::video(f.turned(0))); &level } _ => b };
         let mut px = vec![0u32; (b.w * b.h) as usize];
-        for (y, o) in px.chunks_exact_mut(b.w.max(1) as usize).enumerate() { b.line(y as i32, o); }
+        for (y, o) in px.chunks_exact_mut(b.w.max(1) as usize).enumerate() {
+            b.line(if flip { b.h - 1 - y as i32 } else { y as i32 }, o);
+        }
         return host::picture(c, n, b.w, b.h, unsafe { std::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 4) });
     }
     let n = c.known(n, kind);

@@ -388,6 +388,8 @@ impl Machine {
         if self.vm.ext.files.watch.eager.get() && self.vm.ext.files.watch.rings(t) { self.tell("Ltinydroid/Media;", "stirred(Ljava/lang/String;)V", ""); }
         let jobs = crate::adb::exec::tick(self).min(crate::a64::timer::ring(&mut self.vm)).min(crate::keymap::step(&mut self.vm));
         let sound = crate::fw::audio::tick(&mut self.vm);
+        let cam = crate::fw::camera::tick(&mut self.vm);
+        let mic = crate::fw::mic::tick(&mut self.vm);
         let now = self.vm.host.now();
         let calm = if r.is_some() { self.vm.calm } else { 0 };
         let again = self.keep.run(&mut self.vm, now, calm, ran).min(self.listens(now));
@@ -404,7 +406,7 @@ impl Machine {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let d = if d > 3 * MS && again > 0 && jobs > 0 { let t = self.vm.host.spent(); let more = crate::dj::ahead(&mut self.vm, d); if std::mem::take(&mut self.vm.dj.warm.slept) { self.keep.work += 50 * MS; } if let Some(c) = &mut self.vm.ext.fw.pulse.cost { c.last += self.vm.host.spent() - t; } d.min(more) } else { d };
         let d = if d > 3 * MS && again > 0 && jobs > 0 { let t = self.vm.host.spent(); let more = crate::facts::step(&mut self.vm, now, d); if let Some(c) = &mut self.vm.ext.fw.pulse.cost { c.last += self.vm.host.spent() - t; } d.min(more) } else { d };
-        (if self.vm.ext.fw.ui.bar != 0 || self.vm.ext.fw.ui.meter { d.min(1_000_000_000) } else { d }).min(again).min(sound).min(jobs).min(self.vm.ext.files.fs.soon()).min(self.vm.ext.files.watch.next(now)).min(rest)
+        (if self.vm.ext.fw.ui.bar != 0 || self.vm.ext.fw.ui.meter { d.min(1_000_000_000) } else { d }).min(again).min(sound).min(cam).min(mic).min(jobs).min(self.vm.ext.files.fs.soon()).min(self.vm.ext.files.watch.next(now)).min(rest)
     }
     /// How long it may sleep now, if `step` has said `d` and somebody may have come since then: a finger, a key, a command, a window that wants a picture. Whoever got something to do by
     /// that has his turn when it is time for it, and not when something else would have moved.

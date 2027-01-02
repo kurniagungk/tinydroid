@@ -29,15 +29,28 @@ import java.util.Map;
 public final class Codec implements Runnable {
     /** All decoders: the first ones are for pictures, the others for sound (Tune). */
     private static final int FILMS = 2;
-    private static final String[] NAMES = { "OMX.tinydroid.avc.decoder", "OMX.tinydroid.hevc.decoder", "OMX.tinydroid.aac.decoder", "OMX.tinydroid.mp3.decoder", "OMX.tinydroid.vorbis.decoder", "OMX.tinydroid.raw.decoder", "OMX.tinydroid.flac.decoder", "OMX.tinydroid.opus.decoder" }, MIMES = { MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_AUDIO_AAC, MediaFormat.MIMETYPE_AUDIO_MPEG, MediaFormat.MIMETYPE_AUDIO_VORBIS, MediaFormat.MIMETYPE_AUDIO_RAW, MediaFormat.MIMETYPE_AUDIO_FLAC, MediaFormat.MIMETYPE_AUDIO_OPUS };
+    private static final int AVC_ENC = 8, AAC_ENC = 9;
+    private static final String[] NAMES = { "OMX.tinydroid.avc.decoder", "OMX.tinydroid.hevc.decoder", "OMX.tinydroid.aac.decoder", "OMX.tinydroid.mp3.decoder", "OMX.tinydroid.vorbis.decoder", "OMX.tinydroid.raw.decoder", "OMX.tinydroid.flac.decoder", "OMX.tinydroid.opus.decoder", "OMX.tinydroid.avc.encoder", "OMX.tinydroid.aac.encoder" }, MIMES = { MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_AUDIO_AAC, MediaFormat.MIMETYPE_AUDIO_MPEG, MediaFormat.MIMETYPE_AUDIO_VORBIS, MediaFormat.MIMETYPE_AUDIO_RAW, MediaFormat.MIMETYPE_AUDIO_FLAC, MediaFormat.MIMETYPE_AUDIO_OPUS, MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_AUDIO_AAC };
     private static int find(String[] l, String s) { for (int i = 0; i < l.length; i++) if (l[i].equalsIgnoreCase(s)) return i; return -1; }
+    private static int find(String s, boolean type, boolean encoder) {
+        int count = native_getCodecCount();
+        for (int i = 0; i < count; i++) {
+            if (type ? ((i >= AVC_ENC) == encoder && MIMES[i].equalsIgnoreCase(s)) : NAMES[i].equalsIgnoreCase(s)) return i;
+        }
+        return -1;
+    }
     /** Pictures ready for the app before it takes them; the decoder makes them when they are about to be shown. */
     private static final int AHEAD = 2;
     /** So many buffers can be with the app; while it has them all the decoder waits, as on a phone. An app with a callback gets everything at once, and one that
      *  only makes a clip ready keeps it. For pictures there are 32 places: one packet can bring sixteen of them. */
     private static final int MOST = 16, MOST_SOUND = 8;
     /** Is there room for what the next packet brings? */
-    private boolean room() { int n = 0; for (Out o : held) if (o != null) n++; return kind >= FILMS ? ready.size() < 6 && n < MOST_SOUND : ready.size() < AHEAD && n < MOST; }
+    private boolean room() {
+        int n = 0;
+        for (Out o : held) if (o != null) n++;
+        if (encMode) return ready.size() + n < held.length;
+        return kind >= FILMS ? ready.size() < 6 && n < MOST_SOUND : ready.size() < AHEAD && n < MOST;
+    }
     private static final Peers<Codec> all = new Peers<>(MediaCodec.class);
     private static final boolean LOG = android.os.SystemProperties.getBoolean("debug.codec", false);
     private static void log(MediaCodec c, String s) { android.util.Log.d("Codec", System.identityHashCode(c) % 1000 + " " + Thread.currentThread().getName() + ": " + s); }
@@ -71,6 +84,22 @@ public final class Codec implements Runnable {
     static native int copy(long f, ByteBuffer out);
     static native Bitmap picture(long f);
     static native void free(long f);
+    static native boolean canEncodeVideo();
+    static native long encOpen(int w, int h, int fps, int bitrate, int keyInterval);
+    static native Surface encSurface(long e, int w, int h);
+    static native void encAttach(long e, Surface s, int w, int h);
+    static native int encStep(long e);
+    static native byte[] encCsd(long e, int index);
+    static native byte[] encNext(long e, long[] meta);
+    static native void encFlush(long e);
+    static native void encClose(long e);
+    static native boolean canEncodeAudio();
+    static native long aencOpen(int rate, int channels, int bitrate);
+    static native boolean aencPush(long e, long ptr, int size, long ptsUs);
+    static native byte[] aencCsd(long e);
+    static native byte[] aencNext(long e, long[] meta);
+    static native void aencFlush(long e);
+    static native void aencClose(long e);
 
     private static final class In { int i, off, size, flags; long time; }
     private static final class Out { long f, time, at, ns; int flags, i = -1, size; boolean format; ByteBuffer b; long[] pcm; }
@@ -94,17 +123,24 @@ public final class Codec implements Runnable {
     private boolean told, rendered, decoding;
     /** Which one of NAMES; the decoder if it is for sound; memory for samples that nobody has at the moment: address, size */
     private final int kind;
-    private long ear;
+    private long ear, enc, aenc;
+    private Surface inputSurface;
+    private boolean ownsInputSurface;
+    private boolean encMode, aencMode, encEos, encFlushed, encFormatSent;
     private final ArrayDeque<long[]> bowls = new ArrayDeque<>();
     private Codec(MediaCodec c, int kind) { me = new WeakReference<>(c); this.kind = kind; }
     private static Codec of(MediaCodec c) { return all.get(c, "codec is released already"); }
 
     static void native_init() { }
     static void native_setup(MediaCodec c, String name, boolean type, boolean encoder) {
-        int k = encoder ? -1 : find(type ? MIMES : NAMES, name);
+        int k = find(name, type, encoder);
         if (k < 0) throw new IllegalArgumentException("Failed to initialize " + name + ", error 0xfffffffe");
-        android.util.Log.i("Codec", "decoder for " + name);
-        all.put(c, new Codec(c, k));
+        boolean isEnc = k >= AVC_ENC;
+        android.util.Log.i("Codec", (isEnc ? "encoder" : "decoder") + " for " + name);
+        Codec x = new Codec(c, k);
+        x.encMode = isEnc;
+        x.aencMode = k == AAC_ENC;
+        all.put(c, x);
     }
     static void native_finalize(MediaCodec c) { native_release(c); }
     static void native_release(MediaCodec c) { if (LOG) log(c, "release"); Codec x = all.remove(c); if (x != null) synchronized (x) { x.gone = true; x.end(true); } }
@@ -115,20 +151,93 @@ public final class Codec implements Runnable {
     static void native_enableOnFrameRenderedListener(MediaCodec c, boolean on) { of(c).rendered = on; }
     static void native_configure(MediaCodec c, String[] k, Object[] v, Surface s, MediaCrypto crypto, IHwBinder d, int flags) {
         Codec x = of(c);
-        if ((flags & MediaCodec.CONFIGURE_FLAG_ENCODE) != 0) throw new IllegalArgumentException("this codec cannot encode");
+        boolean wantsEnc = (flags & MediaCodec.CONFIGURE_FLAG_ENCODE) != 0;
+        if (wantsEnc != x.encMode) throw new IllegalArgumentException(wantsEnc ? "this codec cannot encode" : "this codec is an encoder");
         x.end(true);
         x.format = new HashMap<>();
         for (int i = 0; i < k.length; i++) x.format.put(k[i], v[i]);
         x.surface = s;
+        if (x.encMode) {
+            if (x.aencMode) {
+                int rate = x.num(MediaFormat.KEY_SAMPLE_RATE, 48000);
+                int ch = x.num(MediaFormat.KEY_CHANNEL_COUNT, 1);
+                int br = x.num(MediaFormat.KEY_BIT_RATE, 96000);
+                x.aenc = aencOpen(rate, ch, Math.max(32000, br));
+                if (x.aenc == 0) throw new IllegalArgumentException("Failed to configure audio encoder");
+            } else {
+                int w = x.num(MediaFormat.KEY_WIDTH, 0), h = x.num(MediaFormat.KEY_HEIGHT, 0);
+                int fps = x.num(MediaFormat.KEY_FRAME_RATE, 30);
+                int bitrate = x.num(MediaFormat.KEY_BIT_RATE, w >= 1280 ? 4_000_000 : 2_000_000);
+                int gop = x.num(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+                x.enc = encOpen(w, h, Math.max(1, fps), Math.max(64000, bitrate), Math.max(1, gop));
+                if (x.enc == 0) throw new IllegalArgumentException("Failed to configure video encoder");
+            }
+            x.encEos = false; x.encFlushed = false; x.encFormatSent = false;
+        }
         if (LOG) log(c, "configure " + x.format + " " + s);
     }
     static void native_setSurface(MediaCodec c, Surface s) { if (LOG) log(c, "surface " + s); Codec x = of(c); synchronized (x) { x.surface = s; } }
-    static void native_setInputSurface(MediaCodec c, Surface s) { throw new IllegalArgumentException("no input surface"); }
+    static void native_setInputSurface(MediaCodec c, Surface s) {
+        Codec x = of(c);
+        synchronized (x) {
+            if (!x.encMode || x.aencMode || x.enc == 0) throw new IllegalStateException("encoder not configured");
+            if (x.inputSurface != null) throw new IllegalStateException("input surface already set");
+            if (s == null || !s.isValid()) throw new IllegalArgumentException("invalid input surface");
+            encAttach(x.enc, s, x.num(MediaFormat.KEY_WIDTH, 0), x.num(MediaFormat.KEY_HEIGHT, 0));
+            x.inputSurface = s;
+            x.ownsInputSurface = false;
+        }
+    }
+    static Surface createInputSurface(MediaCodec c) {
+        Codec x = of(c);
+        synchronized (x) {
+            if (!x.encMode || x.enc == 0) throw new IllegalStateException("encoder not configured");
+            if (x.inputSurface == null) {
+                x.inputSurface = encSurface(x.enc, x.num(MediaFormat.KEY_WIDTH, 0), x.num(MediaFormat.KEY_HEIGHT, 0));
+                x.ownsInputSurface = true;
+            }
+            return x.inputSurface;
+        }
+    }
+    static void signalEndOfInputStream(MediaCodec c) {
+        Codec x = of(c);
+        synchronized (x) {
+            if (!x.encMode || x.enc == 0) throw new IllegalStateException("not an encoder");
+            x.encEos = true;
+            x.notifyAll();
+        }
+    }
     private int num(String k, int d) { Object o = format.get(k); return o instanceof Number ? ((Number) o).intValue() : d; }
     static void native_start(MediaCodec c) { of(c).start(); }
     private byte[] csd(int i) { Object o = format.get("csd-" + i); if (!(o instanceof ByteBuffer)) return null; byte[] b = new byte[((ByteBuffer) o).remaining()]; ((ByteBuffer) o).duplicate().get(b); return b; }
     private synchronized void start() {
         if (gone) throw new IllegalStateException("codec is released already");
+        if (encMode) {
+            if (aencMode) {
+                if (aenc == 0) throw new IllegalStateException("audio encoder not configured");
+                if (in == 0) {
+                    int n = Math.max(num(MediaFormat.KEY_MAX_INPUT_SIZE, 0), 32 << 10);
+                    each = n + 63 & ~63;
+                    in = mem.allocateMemory((long) each * mine.length);
+                }
+                java.util.Arrays.fill(mine, false);
+                spare.clear();
+                for (int i = 0; i < mine.length; i++) free(i);
+                encEos = false; encFlushed = false; encFormatSent = false;
+                run = ++runs;
+                Thread t = new Thread(null, this, "codec-aenc", 256 << 10);
+                t.setDaemon(true);
+                t.start();
+                return;
+            }
+            if (enc == 0) throw new IllegalStateException("encoder not configured");
+            encEos = false; encFlushed = false; encFormatSent = false;
+            run = ++runs;
+            Thread t = new Thread(null, this, "codec-enc", 256 << 10);
+            t.setDaemon(true);
+            t.start();
+            return;
+        }
         if (kind >= FILMS) { if (ear == 0) ear = Tune.start(MIMES[kind], num(MediaFormat.KEY_SAMPLE_RATE, 44100), num(MediaFormat.KEY_CHANNEL_COUNT, 2), csd(0), csd(1)); if (ear == 0) throw new IllegalStateException("start failed"); }
         else if (dec == 0) {
             dec = open(kind);
@@ -189,6 +298,8 @@ public final class Codec implements Runnable {
         for (Out o : ready) { if (o.format) dims = null; free(o); } for (Out o : shows) free(o);
         for (int i = 0; i < held.length; i++) if (held[i] != null) { free(held[i]); held[i] = null; }
         ready.clear(); shows.clear(); todo.clear(); spare.clear();
+        if (aenc != 0) { if (close) { aencClose(aenc); aenc = 0; if (in != 0) { mem.freeMemory(in); in = 0; } out = null; } return; }
+        if (enc != 0) { if (close) { encClose(enc); enc = 0; if (ownsInputSurface && inputSurface != null) inputSurface.release(); inputSurface = null; out = null; } return; }
         if (ear != 0) { if (close) { Tune.stop(ear); ear = 0; mem.freeMemory(in); in = 0; dims = null; out = null; for (long[] b : bowls) mem.freeMemory(b[0]); bowls.clear(); } else Tune.restart(ear); return; }
         if (dec == 0) return;
         if (close) { close(dec); dec = 0; mem.freeMemory(in); in = 0; told = false; dims = null; if (surface != null) rest(surface); } else flush(dec);
@@ -223,10 +334,139 @@ public final class Codec implements Runnable {
         }
     }
 
+    private void encode(int id) {
+        long[] meta = new long[2];
+        while (true) {
+            long e;
+            boolean doFlush;
+            synchronized (this) {
+                if (run != id || enc == 0) return;
+                e = enc;
+                doFlush = encEos && !encFlushed;
+                decoding = true;
+            }
+            int fed = encStep(e);
+            if (doFlush) { encFlush(e); synchronized (this) { encFlushed = true; } }
+            byte[] pkt = encNext(e, meta);
+            synchronized (this) {
+                decoding = false;
+                notifyAll();
+                if (run != id || enc != e) return;
+                if (pkt != null) {
+                    if (!encFormatSent) {
+                        byte[] sps = encCsd(e, 0), pps = encCsd(e, 1);
+                        if (sps != null && pps != null) {
+                            Map<String, Object> m = new HashMap<>();
+                            m.put(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_VIDEO_AVC);
+                            m.put(MediaFormat.KEY_WIDTH, num(MediaFormat.KEY_WIDTH, 0));
+                            m.put(MediaFormat.KEY_HEIGHT, num(MediaFormat.KEY_HEIGHT, 0));
+                            m.put("csd-0", ByteBuffer.wrap(sps));
+                            m.put("csd-1", ByteBuffer.wrap(pps));
+                            m.put(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                            out = m;
+                            encFormatSent = true;
+                            if (calls) post(4, 0, m); else { Out f = new Out(); f.format = true; ready.add(f); }
+                        }
+                    }
+                    Out o = new Out();
+                    o.b = ByteBuffer.allocateDirect(pkt.length).order(ByteOrder.nativeOrder());
+                    o.b.put(pkt);
+                    o.b.flip();
+                    o.size = pkt.length;
+                    o.time = meta[0];
+                    o.flags = meta[1] != 0 ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                    if (!emitEncoded(o, id)) return;
+                    continue;
+                }
+                if (encFlushed && fed == 0) {
+                    Out o = new Out();
+                    o.time = meta[0];
+                    o.flags = MediaCodec.BUFFER_FLAG_END_OF_STREAM;
+                    emitEncoded(o, id);
+                    return;
+                }
+                if (fed == 0) try { wait(8); } catch (InterruptedException ex) { return; }
+            }
+        }
+    }
+
+    private void encodeAudio(int id) {
+        long[] meta = new long[1];
+        while (true) {
+            In i;
+            long e;
+            boolean doFlush;
+            synchronized (this) {
+                if (run != id || aenc == 0) return;
+                while (run == id && todo.isEmpty() && !encEos) {
+                    try { wait(8); } catch (InterruptedException ex) { return; }
+                }
+                if (run != id || aenc == 0) return;
+                i = todo.poll();
+                e = aenc;
+                doFlush = (encEos && todo.isEmpty()) || (i != null && (i.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0);
+                decoding = true;
+            }
+            if (i != null && i.size > 0) aencPush(e, in + (long) each * i.i + i.off, i.size, i.time);
+            if (doFlush) { aencFlush(e); synchronized (this) { encFlushed = true; } }
+            byte[] pkt = aencNext(e, meta);
+            synchronized (this) {
+                decoding = false;
+                notifyAll();
+                if (run != id || aenc != e) return;
+                if (i != null) free(i.i);
+                while (pkt != null) {
+                    if (!encFormatSent) {
+                        byte[] asc = aencCsd(e);
+                        if (asc != null) {
+                            Map<String, Object> m = new HashMap<>();
+                            m.put(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_AUDIO_AAC);
+                            m.put(MediaFormat.KEY_SAMPLE_RATE, num(MediaFormat.KEY_SAMPLE_RATE, 48000));
+                            m.put(MediaFormat.KEY_CHANNEL_COUNT, num(MediaFormat.KEY_CHANNEL_COUNT, 1));
+                            m.put(MediaFormat.KEY_BIT_RATE, num(MediaFormat.KEY_BIT_RATE, 96000));
+                            m.put("csd-0", ByteBuffer.wrap(asc));
+                            out = m;
+                            encFormatSent = true;
+                            if (calls) post(4, 0, m); else { Out f = new Out(); f.format = true; ready.add(f); }
+                        }
+                    }
+                    Out o = new Out();
+                    o.b = ByteBuffer.allocateDirect(pkt.length).order(ByteOrder.nativeOrder());
+                    o.b.put(pkt);
+                    o.b.flip();
+                    o.size = pkt.length;
+                    o.time = meta[0];
+                    o.flags = MediaCodec.BUFFER_FLAG_KEY_FRAME;
+                    if (!emitEncoded(o, id)) return;
+                    pkt = aencNext(e, meta);
+                }
+                if (encFlushed && todo.isEmpty()) {
+                    Out o = new Out();
+                    o.time = meta[0];
+                    o.flags = MediaCodec.BUFFER_FLAG_END_OF_STREAM;
+                    emitEncoded(o, id);
+                    return;
+                }
+            }
+        }
+    }
+
+    /** Keep each output buffer owned by its recipient until release or stop. */
+    private boolean emitEncoded(Out o, int id) {
+        while (run == id && !room()) {
+            try { wait(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+        }
+        if (run != id) return false;
+        add(o);
+        return true;
+    }
+
     @Override public void run() {
         int id;
         android.os.Process.setThreadPriority(-8);
         synchronized (this) { id = run; }
+        if (aencMode) { if (id != 0) encodeAudio(id); return; }
+        if (encMode) { if (id != 0) encode(id); return; }
         if (kind >= FILMS) { if (id != 0) hear(id); return; }
         while (true) {
             In i;
@@ -293,7 +533,7 @@ public final class Codec implements Runnable {
         while (i < held.length - 1 && held[i] != null) i++;
         if (held[i] != null) free(held[i]);
         held[i] = o; o.i = i;
-        b.set(0, kind >= FILMS ? o.size : o.f == 0 ? 0 : surface != null ? 8 : bytes(o), o.time, o.flags);
+        b.set(0, encMode ? o.size : kind >= FILMS ? o.size : o.f == 0 ? 0 : surface != null ? 8 : bytes(o), o.time, o.flags);
         return i;
     }
     private void show(Out o, long now) {
@@ -380,6 +620,7 @@ public final class Codec implements Runnable {
         synchronized (x) {
             if (input) { if (x.in == 0 || i < 0 || i >= x.mine.length) return null; return view(x.in + (long) x.each * i, x.each); }
             Out o = i < 0 || i >= x.held.length ? null : x.held[i];
+            if (x.encMode) return o == null || o.b == null ? null : view(((sun.nio.ch.DirectBuffer) o.b).address(), o.b.capacity());
             if (x.kind >= FILMS) return o == null ? null : view(o.pcm == null ? x.in : o.pcm[0], o.size);
             if (o == null || x.surface != null || o.f == 0) return null;
             if (o.b == null) { o.b = ByteBuffer.allocateDirect(bytes(o)).order(ByteOrder.nativeOrder()); copy(o.f, o.b); }
@@ -426,7 +667,7 @@ public final class Codec implements Runnable {
         Codec x = of(c);
         if (!input && x.out != null) return new HashMap<>(x.out);
         Map<String, Object> m = new HashMap<>(x.format);
-        if (!input) m.put(MediaFormat.KEY_MIME, x.kind >= FILMS ? MediaFormat.MIMETYPE_AUDIO_RAW : MediaFormat.MIMETYPE_VIDEO_RAW);
+        if (!input) m.put(MediaFormat.KEY_MIME, x.aencMode ? MediaFormat.MIMETYPE_AUDIO_AAC : x.encMode ? MediaFormat.MIMETYPE_VIDEO_AVC : x.kind >= FILMS ? MediaFormat.MIMETYPE_AUDIO_RAW : MediaFormat.MIMETYPE_VIDEO_RAW);
         return m;
     }
     static Map<String, Object> getOutputFormatNative(MediaCodec c, int i) { return getFormatNative(c, false); }
@@ -435,15 +676,47 @@ public final class Codec implements Runnable {
     static MediaCodecInfo getOwnCodecInfo(MediaCodec c) { return MediaCodecList.getCodecInfoAt(of(c).kind); }
 
     // ---- MediaCodecList ----
-    static int native_getCodecCount() { return NAMES.length; }
-    static String getCodecName(int i) { return NAMES[i]; }
-    static String getCanonicalName(int i) { return NAMES[i]; }
-    static int getAttributes(int i) { return i >= FILMS ? 4 : 2 | 8; /* from the vendor, as quick as hardware; those for sound are only software */ }
-    static String[] getSupportedTypes(int i) { return new String[] { MIMES[i] }; }
-    static int findCodecByName(String n) { return find(NAMES, n); }
+    static int native_getCodecCount() { return AVC_ENC + (canEncodeVideo() ? 1 : 0) + (canEncodeAudio() ? 1 : 0); }
+    static String getCodecName(int i) { return i == AVC_ENC && !canEncodeVideo() && canEncodeAudio() ? NAMES[AAC_ENC] : NAMES[i]; }
+    static String getCanonicalName(int i) { return getCodecName(i); }
+    static int getAttributes(int i) { int k = find(getCodecName(i), false, true); return k >= AVC_ENC ? (1 | (k == AAC_ENC ? 4 : 2 | 8)) : i >= FILMS ? 4 : 2 | 8; /* FLAG_IS_ENCODER=1, vendor=2, sw=4, hw=8 */ }
+    static String[] getSupportedTypes(int i) { return new String[] { i == AVC_ENC && !canEncodeVideo() && canEncodeAudio() ? MIMES[AAC_ENC] : MIMES[i] }; }
+    static int findCodecByName(String n) {
+        int i = find(NAMES, n);
+        if (i == AVC_ENC && !canEncodeVideo()) return -1;
+        if (i == AAC_ENC && !canEncodeAudio()) return -1;
+        return i;
+    }
     static Map<String, Object> native_getGlobalSettings() { return new HashMap<>(); }
     static MediaCodecInfo.CodecCapabilities getCodecCapabilities(int i, String type) throws ReflectiveOperationException {
         android.util.Log.d("Codec", "asked for " + type);
+        if (i == AAC_ENC || (i == AVC_ENC && !canEncodeVideo() && canEncodeAudio())) {
+            MediaCodecInfo.CodecProfileLevel[] l = new MediaCodecInfo.CodecProfileLevel[1];
+            l[0] = new MediaCodecInfo.CodecProfileLevel();
+            l[0].profile = MediaCodecInfo.CodecProfileLevel.AACObjectLC;
+            Map<String, Object> f = new HashMap<>(), c = new HashMap<>();
+            f.put(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_AUDIO_AAC);
+            c.put(MediaFormat.KEY_MIME, MediaFormat.MIMETYPE_AUDIO_AAC);
+            c.put("max-channel-count", "2");
+            c.put("sample-rate-ranges", "16000,32000,44100,48000");
+            c.put("bitrate-range", "32000-256000");
+            c.put("max-concurrent-instances", "2");
+            return caps(l, new int[0], f, c);
+        }
+        if (i >= AVC_ENC) {
+            MediaCodecInfo.CodecProfileLevel[] l = new MediaCodecInfo.CodecProfileLevel[1];
+            l[0] = new MediaCodecInfo.CodecProfileLevel();
+            l[0].profile = MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline;
+            l[0].level = MediaCodecInfo.CodecProfileLevel.AVCLevel31;
+            int[] colors = { MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible };
+            Map<String, Object> f = new HashMap<>(), c = new HashMap<>();
+            f.put(MediaFormat.KEY_MIME, MIMES[i]);
+            c.put(MediaFormat.KEY_MIME, MIMES[i]);
+            c.put("size-range", "16x16-1280x720"); c.put("alignment", "2x2"); c.put("block-size", "16x16");
+            c.put("frame-rate-range", "1-30"); c.put("bitrate-range", "64000-20000000");
+            c.put("max-concurrent-instances", "1");
+            return caps(l, colors, f, c);
+        }
         if (i >= FILMS) {
             MediaCodecInfo.CodecProfileLevel[] l = new MediaCodecInfo.CodecProfileLevel[i == FILMS ? 3 : 0];
             for (int k = 0; k < l.length; k++) { l[k] = new MediaCodecInfo.CodecProfileLevel(); l[k].profile = new int[] { 2, 5, 29 }[k]; }
