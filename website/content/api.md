@@ -40,6 +40,8 @@ An APK at the end is opened for this run, without being installed. Without optio
 |---|---|
 | `--net` | Lets apps use the network. With `--serve` or `--script` it is off without this. In a window it is on. |
 | `--offline` | Blocks the network for apps. |
+| `--camera` | Allows apps to request webcam access through Camera1 or Camera2. Off by default. |
+| `--mic` | Allows apps to request microphone access on macOS. Off by default. |
 | `--proxy URL` | Reaches the network through an HTTP proxy. |
 | `--locale id-ID` | Another language and country than that of the computer. |
 | `--sim CC` | A SIM card from this country, such as `id`, to try an app with it. Otherwise there is none. |
